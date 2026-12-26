@@ -51,6 +51,10 @@ jobs:
         run: cargo test --lib
 
       - name: Build NSIS installer (CUDA)
+        env:
+          # GitHub runners have no GPU/nvidia-smi; bindgen_cuda needs the
+          # target compute capability explicitly (89 = RTX 40 series).
+          CUDA_COMPUTE_CAP: "89"
         run: cargo tauri build --features cuda --bundles nsis
 
       - name: Upload installer artifact
