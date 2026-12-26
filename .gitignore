@@ -1,0 +1,20 @@
+# Rust / Tauri build output
+src-tauri/target/
+src-tauri/gen/
+
+# Bundled binaries fetched at build time (see scripts/fetch-ffmpeg.*)
+src-tauri/binaries/ffmpeg-*
+src-tauri/binaries/ffmpeg.exe
+src-tauri/binaries/ffmpeg
+
+# Generated icons (see scripts/generate-icon.py + `cargo tauri icon`)
+src-tauri/icons/
+
+# Model weights are configured by the user, never committed
+models/
+*.safetensors
+*.gguf
+
+__pycache__/
+*.pyc
+.DS_Store
