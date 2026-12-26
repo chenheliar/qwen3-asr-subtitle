@@ -1,0 +1,36 @@
+[package]
+name = "qwen3-asr-subtitle"
+version = "0.3.0"
+description = "Drag-and-drop video subtitle generator powered by Qwen3-ASR (pure Rust)"
+authors = ["Heliar"]
+edition = "2021"
+
+[lib]
+name = "qwen3_asr_subtitle_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = []
+# Windows / Linux NVIDIA GPU build (used for the release installer).
+cuda = ["qwen3-asr/cuda"]
+# macOS Apple Silicon build.
+metal = ["qwen3-asr/metal"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.15"
+hound = "3.5"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json", "multipart"] }
+keyring = "3"
+# Pure-Rust Qwen3-ASR inference on candle: no Python, no PyTorch.
+qwen3-asr = { version = "0.2", default-features = false }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
