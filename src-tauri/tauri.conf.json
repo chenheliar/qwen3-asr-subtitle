@@ -8,11 +8,11 @@
       {
         "center": true,
         "dragDropEnabled": true,
-        "height": 820,
+        "height": 760,
         "minHeight": 640,
-        "minWidth": 720,
+        "minWidth": 900,
         "title": "视频字幕生成器",
-        "width": 880
+        "width": 1080
       }
     ],
     "withGlobalTauri": true
@@ -47,5 +47,5 @@
   },
   "identifier": "com.heliar.qwen3-asr-subtitle",
   "productName": "视频字幕生成器",
-  "version": "0.3.0"
+  "version": "0.4.0"
 }

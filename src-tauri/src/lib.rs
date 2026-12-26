@@ -33,6 +33,10 @@ struct SetupState {
     model_ready: bool,
     ffmpeg_ready: bool,
     asr_model_path: Option<String>,
+    /// Human-readable model kind, e.g. "GGUF 量化模型：...Q8_0.gguf".
+    model_description: Option<String>,
+    /// Configured model folder as stored in config.
+    model_path: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -72,7 +76,9 @@ fn get_setup_state(app: AppHandle) -> Result<SetupState, String> {
     Ok(SetupState {
         model_ready: model.is_some(),
         ffmpeg_ready: ffmpeg_path(&app).is_some(),
-        asr_model_path: model.map(|m| m.describe()).or(configured),
+        model_description: model.as_ref().map(|m| m.describe()),
+        asr_model_path: model.map(|m| m.describe()).or_else(|| configured.clone()),
+        model_path: configured,
     })
 }
 
@@ -133,6 +139,22 @@ async fn pick_media_files() -> Vec<String> {
         .unwrap_or_default()
 }
 
+
+#[tauri::command]
+async fn pick_subtitle_files() -> Vec<String> {
+    let files = rfd::AsyncFileDialog::new()
+        .set_title("选择字幕文件")
+        .add_filter("字幕", &["srt", "vtt"])
+        .pick_files()
+        .await;
+    files
+        .map(|list| {
+            list.iter()
+                .map(|f| f.path().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 #[derive(Serialize)]
 struct TranslationSettingsView {
@@ -304,7 +326,13 @@ fn start_transcription(
     language: String,
     format: String,
     overwrite: bool,
+    job_kind: String,
+    target_language: Option<String>,
+    output_mode: Option<String>,
 ) -> Result<(), String> {
+    // "transcribe" = original subtitles only;
+    // "transcribe_translate" = transcribe then translate.
+    let translate_job = job_kind == "transcribe_translate";
     if state.busy.swap(true, Ordering::SeqCst) {
         return Err("已有任务在运行。".to_string());
     }
@@ -317,14 +345,26 @@ fn start_transcription(
         state.busy.store(false, Ordering::SeqCst);
         return Err("安装包里缺少 ffmpeg，请重新安装应用。".to_string());
     };
-    let translation = config::load_config(&data_dir).translation;
+    let mut translation = config::load_config(&data_dir).translation;
+    translation.enabled = translate_job;
+    if let Some(target) = target_language {
+        if !target.trim().is_empty() {
+            translation.target_code = subtitle::language_code(&target);
+            translation.target_language = target;
+        }
+    }
+    if let Some(mode) = output_mode {
+        if mode == "bilingual" || mode == "translated" {
+            translation.output_mode = mode;
+        }
+    }
     let translation_key = if translation.enabled {
         match config::load_api_key(&translation.provider) {
             Some(key) => Some(key),
             None => {
                 state.busy.store(false, Ordering::SeqCst);
                 return Err(
-                    "已开启翻译，但还没填写翻译服务的 API Key，请先在翻译设置里填写并保存。"
+                    "还没填写翻译服务的 API Key，请先在设置「翻译」页填写并保存。"
                         .to_string(),
                 );
             }
@@ -335,11 +375,18 @@ fn start_transcription(
 
     state.cancel.store(false, Ordering::SeqCst);
     let cancel = state.cancel.clone();
+    let job_kind_event = job_kind.clone();
     // Share the engine cache with the worker thread through the app state.
     let app_handle = app.clone();
     std::thread::spawn(move || {
         let state = app_handle.state::<AppState>();
-        let emit = |payload: serde_json::Value| {
+        let emit = |mut payload: serde_json::Value| {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "job_kind".to_string(),
+                    serde_json::Value::String(job_kind_event.clone()),
+                );
+            }
             let _ = app_handle.emit("transcription-event", payload);
         };
         // Build the segment transcriber for the configured model kind:
@@ -427,6 +474,7 @@ fn start_transcription(
             let media = PathBuf::from(file);
             let file_for_progress = file.clone();
             let app_for_progress = app_handle.clone();
+            let job_kind_progress = job_kind_event.clone();
             let translation_enabled = translation.enabled;
             let outcome = pipeline::transcribe_file(
                 &ffmpeg,
@@ -439,6 +487,7 @@ fn start_transcription(
                         "transcription-event",
                         serde_json::json!({
                             "type": "progress",
+                            "job_kind": job_kind_progress,
                             "file": file_for_progress,
                             "percent": if translation_enabled {
                                 percent * 85 / 100
@@ -465,6 +514,7 @@ fn start_transcription(
                         if let Some(api_key) = translation_key.as_deref() {
                             let app_for_translation = app_handle.clone();
                             let file_for_translation = file.clone();
+                            let job_kind_translation = job_kind_event.clone();
                             let target = translation.target_language.clone();
                             match translate::translate_cues(
                                 &translation,
@@ -477,6 +527,7 @@ fn start_transcription(
                                         "transcription-event",
                                         serde_json::json!({
                                             "type": "progress",
+                                            "job_kind": job_kind_translation,
                                             "file": file_for_translation,
                                             "percent": percent,
                                             "message": format!(
@@ -582,6 +633,184 @@ fn start_transcription(
     Ok(())
 }
 
+/// Translate existing subtitle files (.srt / .vtt) without transcription.
+/// Output sits beside the input: movie.en.srt -> movie.en.zh.srt.
+#[tauri::command]
+fn start_subtitle_translation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    files: Vec<String>,
+    target_language: String,
+    output_mode: String,
+    overwrite: bool,
+) -> Result<(), String> {
+    if state.busy.swap(true, Ordering::SeqCst) {
+        return Err("已有任务在运行。".to_string());
+    }
+    let data_dir = match app_data_dir(&app) {
+        Ok(dir) => dir,
+        Err(message) => {
+            state.busy.store(false, Ordering::SeqCst);
+            return Err(message);
+        }
+    };
+    let mut translation = config::load_config(&data_dir).translation;
+    translation.enabled = true;
+    if !target_language.trim().is_empty() {
+        translation.target_code = subtitle::language_code(&target_language);
+        translation.target_language = target_language;
+    }
+    if output_mode == "bilingual" || output_mode == "translated" {
+        translation.output_mode = output_mode;
+    }
+    let Some(api_key) = config::load_api_key(&translation.provider) else {
+        state.busy.store(false, Ordering::SeqCst);
+        return Err(
+            "还没填写翻译服务的 API Key，请先在设置「翻译」页填写并保存。"
+                .to_string(),
+        );
+    };
+
+    state.cancel.store(false, Ordering::SeqCst);
+    let cancel = state.cancel.clone();
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let state = app_handle.state::<AppState>();
+        let emit = |mut payload: serde_json::Value| {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "job_kind".to_string(),
+                    serde_json::Value::String("subtitle_translation".to_string()),
+                );
+            }
+            let _ = app_handle.emit("transcription-event", payload);
+        };
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        let mut cancelled = false;
+
+        for file in &files {
+            if cancel.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
+            let input = PathBuf::from(file);
+            let ext = input
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if ext != "srt" && ext != "vtt" {
+                failed += 1;
+                emit(serde_json::json!({
+                    "type": "file_error", "file": file,
+                    "message": "只支持 .srt / .vtt 字幕文件。",
+                }));
+                continue;
+            }
+            let content = match std::fs::read(&input) {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(e) => {
+                    failed += 1;
+                    emit(serde_json::json!({
+                        "type": "file_error", "file": file,
+                        "message": format!("读取字幕文件失败：{e}"),
+                    }));
+                    continue;
+                }
+            };
+            let cues = subtitle::parse_subtitles(&content, &ext);
+            if cues.is_empty() {
+                failed += 1;
+                emit(serde_json::json!({
+                    "type": "file_error", "file": file,
+                    "message": "没有解析到字幕条目，请确认文件格式。",
+                }));
+                continue;
+            }
+            emit(serde_json::json!({
+                "type": "progress", "file": file, "percent": 5,
+                "message": format!("翻译成{}中：0/{} 条", translation.target_language, cues.len()),
+            }));
+            let app_for_progress = app_handle.clone();
+            let file_for_progress = file.clone();
+            let target = translation.target_language.clone();
+            let translated = translate::translate_cues(
+                &translation,
+                &api_key,
+                &cues,
+                &cancel,
+                move |done, total| {
+                    let percent = 5 + (94 * done / total.max(1)) as u32;
+                    let _ = app_for_progress.emit(
+                        "transcription-event",
+                        serde_json::json!({
+                            "type": "progress",
+                            "job_kind": "subtitle_translation",
+                            "file": file_for_progress,
+                            "percent": percent,
+                            "message": format!("翻译成{target}中：{done}/{total} 条"),
+                        }),
+                    );
+                },
+            );
+            match translated {
+                Ok(lines) => {
+                    let final_cues =
+                        translate::merge_cues(&cues, &lines, &translation.output_mode);
+                    let parent = input.parent().unwrap_or_else(|| Path::new("."));
+                    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+                    let output = parent.join(format!(
+                        "{stem}.{}.{ext}",
+                        translation.target_code
+                    ));
+                    match write_subtitle(&output, &final_cues, &ext, overwrite) {
+                        Ok(written) => {
+                            succeeded += 1;
+                            emit(serde_json::json!({
+                                "type": "file_done",
+                                "file": file,
+                                "output": written.to_string_lossy(),
+                                "cues": final_cues.len(),
+                                "detected_language": "",
+                                "translated": true,
+                                "target_language": translation.target_language,
+                                "output_mode": translation.output_mode,
+                            }));
+                        }
+                        Err(message) => {
+                            failed += 1;
+                            emit(serde_json::json!({
+                                "type": "file_error", "file": file,
+                                "message": message,
+                            }));
+                        }
+                    }
+                }
+                Err(message) if message == "已取消" => {
+                    cancelled = true;
+                    break;
+                }
+                Err(message) => {
+                    failed += 1;
+                    emit(serde_json::json!({
+                        "type": "file_error", "file": file,
+                        "message": format!("翻译失败：{message}"),
+                    }));
+                }
+            }
+        }
+
+        if cancelled {
+            emit(serde_json::json!({ "type": "cancelled" }));
+        }
+        emit(serde_json::json!({
+            "type": "done", "succeeded": succeeded, "failed": failed,
+        }));
+        state.busy.store(false, Ordering::SeqCst);
+    });
+    Ok(())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -592,10 +821,12 @@ pub fn run() {
             save_translation_settings,
             test_translation,
             pick_media_files,
+            pick_subtitle_files,
             get_gpu_info,
             open_folder,
             cancel_transcription,
             start_transcription,
+            start_subtitle_translation,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

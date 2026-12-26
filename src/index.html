@@ -7,164 +7,262 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <main>
-    <header>
-      <h1>视频字幕生成器</h1>
-      <p class="subtitle">拖入视频，自动生成字幕文件。全程在你的显卡上运行，不上传。</p>
-      <p id="gpu-info" class="gpu">显卡：检测中…</p>
-    </header>
-
-    <!-- First-run: configure model files -->
-    <section id="setup-panel" class="panel hidden">
-      <h2>配置模型文件</h2>
-      <p>
-        应用、ffmpeg 和推理引擎已经装好了，只差模型文件。请选择模型所在的文件夹，
-        两种都可以，程序会自动识别：
-      </p>
-      <ul class="model-kinds">
-        <li><strong>全量模型</strong>：<code>Qwen3-ASR-1.7B</code> 文件夹（里面有
-          <code>config.json</code> 和 safetensors 权重分片，约 4.5 GB，精度最高）</li>
-        <li><strong>GGUF 量化模型</strong>：包含主模型 <code>.gguf</code> 和
-          <code>mmproj</code> 开头的 <code>.gguf</code> 两个文件的文件夹
-          （例如 Q8_0 版合计约 2.4 GB，精度接近全量）</li>
-      </ul>
-      <p>也可以选它们的上一级文件夹。配置只做这一次，以后打开直接拖视频。</p>
-      <p id="model-path" class="path-text"></p>
-      <p id="model-status" class="check-desc"></p>
-      <div class="actions">
-        <button id="pick-model-button" class="primary big">选择模型文件夹</button>
+  <div class="app">
+    <!-- Left navigation -->
+    <nav class="sidebar">
+      <div class="logo">视频字幕生成器</div>
+      <div class="logo-sub">全程在你的显卡上运行，不上传</div>
+      <button class="nav-item" id="nav-f1" data-page="f1">
+        <span>① 视频生成字幕</span><span class="run-dot hidden" id="dot-f1"></span>
+      </button>
+      <button class="nav-item" id="nav-f2" data-page="f2">
+        <span>② 视频生成翻译字幕</span><span class="run-dot hidden" id="dot-f2"></span>
+      </button>
+      <button class="nav-item" id="nav-f3" data-page="f3">
+        <span>③ 字幕翻译</span><span class="run-dot hidden" id="dot-f3"></span>
+      </button>
+      <div class="nav-spacer"></div>
+      <button class="nav-item" id="nav-settings" data-page="settings">
+        <span>⚙ 设置</span>
+      </button>
+      <div class="nav-status">
+        <div id="nav-gpu">显卡：检测中…</div>
+        <div id="nav-model">模型：未配置</div>
       </div>
-      <p class="check-desc">
-        还没有模型？全量版在 ModelScope 或 Hugging Face 下载
-        <code>Qwen/Qwen3-ASR-1.7B</code> 整个仓库；量化版在 Hugging Face 下载
-        <code>ggml-org/Qwen3-ASR-1.7B-GGUF</code> 里的 Q8_0 主模型和
-        mmproj 两个文件，放到同一个文件夹，然后在这里选择它。
-      </p>
-    </section>
+    </nav>
 
-    <!-- Main workflow -->
-    <section id="main-panel" class="hidden">
-      <h2>① 选择视频语言</h2>
-      <div class="language-row" id="language-row">
-        <button data-language="auto">自动检测</button>
-        <button data-language="Chinese">中文</button>
-        <button data-language="English">英文</button>
-        <button data-language="Japanese">日语</button>
-        <select id="language-more" title="更多语言">
-          <option value="">更多语言…</option>
-          <option value="Cantonese">粤语</option>
-          <option value="Korean">韩语</option>
-          <option value="French">法语</option>
-          <option value="German">德语</option>
-          <option value="Spanish">西班牙语</option>
-          <option value="Portuguese">葡萄牙语</option>
-          <option value="Italian">意大利语</option>
-          <option value="Russian">俄语</option>
-        </select>
-      </div>
+    <!-- Right workspace -->
+    <main class="workspace">
+      <!-- Feature 1: video -> subtitles -->
+      <section class="page" id="page-f1">
+        <h1>视频生成字幕</h1>
+        <p class="page-desc">拖入视频，自动生成原文字幕文件，就在视频旁边。</p>
+        <div class="option-row">
+          <span class="option-label">视频语言</span>
+          <div class="chip-row" id="language-row-f1">
+            <button class="chip" data-language="auto">自动检测</button>
+            <button class="chip" data-language="Chinese">中文</button>
+            <button class="chip" data-language="English">英文</button>
+            <button class="chip" data-language="Japanese">日语</button>
+            <select id="language-more-f1" title="更多语言">
+              <option value="">更多语言…</option>
+              <option value="Cantonese">粤语</option>
+              <option value="Korean">韩语</option>
+              <option value="French">法语</option>
+              <option value="German">德语</option>
+              <option value="Spanish">西班牙语</option>
+              <option value="Portuguese">葡萄牙语</option>
+              <option value="Italian">意大利语</option>
+              <option value="Russian">俄语</option>
+            </select>
+          </div>
+        </div>
+        <div class="drop-zone" id="drop-f1">
+          <p class="drop-title">把视频拖到这里</p>
+          <p class="drop-hint">松手后自动开始 · 也可以点击选择文件<br />
+          支持 MP4 / MKV / MOV / AVI / WebM 及常见音频格式，可一次拖多个</p>
+        </div>
+        <ul class="queue" id="queue-f1"></ul>
+        <div class="progress-bar"><div class="progress-fill" id="progress-f1"></div></div>
+        <p class="status" id="status-f1">就绪。第一次生成会先把模型加载到显卡，需要等几十秒。</p>
+        <div class="actions">
+          <button class="primary" id="choose-f1">选择视频</button>
+          <button id="cancel-f1" disabled>取消</button>
+          <button id="open-f1">打开字幕所在文件夹</button>
+          <button id="clear-f1">清空已完成</button>
+        </div>
+      </section>
 
-      <h2>② 把视频拖进来（可以一次拖多个）</h2>
-      <div id="drop-zone">
-        <p class="drop-title">把视频拖到这里</p>
-        <p class="drop-hint">松手后自动开始生成字幕 · 也可以点击选择文件<br />
-        支持 MP4 / MKV / MOV / AVI / WebM 及常见音频格式</p>
-      </div>
+      <!-- Feature 2: video -> translated subtitles -->
+      <section class="page hidden" id="page-f2">
+        <h1>视频生成翻译字幕</h1>
+        <p class="page-desc">拖入视频，识别后自动翻译，生成双语或仅译文字幕。</p>
+        <div class="option-row">
+          <span class="option-label">视频语言</span>
+          <div class="chip-row" id="language-row-f2">
+            <button class="chip" data-language="auto">自动检测</button>
+            <button class="chip" data-language="Chinese">中文</button>
+            <button class="chip" data-language="English">英文</button>
+            <button class="chip" data-language="Japanese">日语</button>
+            <select id="language-more-f2" title="更多语言">
+              <option value="">更多语言…</option>
+              <option value="Cantonese">粤语</option>
+              <option value="Korean">韩语</option>
+              <option value="French">法语</option>
+              <option value="German">德语</option>
+              <option value="Spanish">西班牙语</option>
+              <option value="Portuguese">葡萄牙语</option>
+              <option value="Italian">意大利语</option>
+              <option value="Russian">俄语</option>
+            </select>
+          </div>
+        </div>
+        <div class="option-row">
+          <span class="option-label">翻译成</span>
+          <select id="target-f2" class="target-select"></select>
+          <div class="chip-row" id="mode-row-f2">
+            <button class="chip" data-mode="bilingual">双语字幕</button>
+            <button class="chip" data-mode="translated">仅译文</button>
+          </div>
+          <button class="provider-link" id="provider-f2" title="翻译服务设置"></button>
+        </div>
+        <div class="drop-zone" id="drop-f2">
+          <p class="drop-title">把视频拖到这里</p>
+          <p class="drop-hint">松手后自动开始 · 也可以点击选择文件<br />
+          支持 MP4 / MKV / MOV / AVI / WebM 及常见音频格式，可一次拖多个</p>
+        </div>
+        <ul class="queue" id="queue-f2"></ul>
+        <div class="progress-bar"><div class="progress-fill" id="progress-f2"></div></div>
+        <p class="status" id="status-f2">就绪。</p>
+        <div class="actions">
+          <button class="primary" id="choose-f2">选择视频</button>
+          <button id="cancel-f2" disabled>取消</button>
+          <button id="open-f2">打开字幕所在文件夹</button>
+          <button id="clear-f2">清空已完成</button>
+        </div>
+      </section>
 
-      <ul id="queue"></ul>
+      <!-- Feature 3: subtitle file translation -->
+      <section class="page hidden" id="page-f3">
+        <h1>字幕翻译</h1>
+        <p class="page-desc">拖入已有的字幕文件，只翻译，不重新识别。译文生成在原文件旁边。</p>
+        <div class="option-row">
+          <span class="option-label">翻译成</span>
+          <select id="target-f3" class="target-select"></select>
+          <div class="chip-row" id="mode-row-f3">
+            <button class="chip" data-mode="bilingual">双语字幕</button>
+            <button class="chip" data-mode="translated">仅译文</button>
+          </div>
+          <button class="provider-link" id="provider-f3" title="翻译服务设置"></button>
+        </div>
+        <div class="drop-zone" id="drop-f3">
+          <p class="drop-title">把字幕文件拖到这里</p>
+          <p class="drop-hint">松手后自动开始翻译 · 也可以点击选择文件<br />
+          支持 .srt / .vtt，可一次拖多个</p>
+        </div>
+        <ul class="queue" id="queue-f3"></ul>
+        <div class="progress-bar"><div class="progress-fill" id="progress-f3"></div></div>
+        <p class="status" id="status-f3">就绪。</p>
+        <div class="actions">
+          <button class="primary" id="choose-f3">选择字幕文件</button>
+          <button id="cancel-f3" disabled>取消</button>
+          <button id="open-f3">打开字幕所在文件夹</button>
+          <button id="clear-f3">清空已完成</button>
+        </div>
+      </section>
 
-      <h2>③ 等它生成完，字幕就在视频旁边</h2>
-      <div class="progress-bar"><div id="progress-fill"></div></div>
-      <p id="status" class="status">就绪。第一次生成会先把模型加载到显卡，需要等几十秒。</p>
+      <!-- Settings -->
+      <section class="page hidden" id="page-settings">
+        <h1>设置</h1>
+        <p class="page-desc">模型和翻译服务配一次就行，之后不用再打开。</p>
+        <div class="tabs">
+          <button class="tab" id="tab-model" data-tab="model">识别模型</button>
+          <button class="tab" id="tab-translation" data-tab="translation">翻译</button>
+        </div>
 
-      <div class="actions">
-        <button id="choose-button">选择视频</button>
-        <button id="cancel-button" disabled>取消</button>
-        <button id="open-folder-button">打开字幕所在文件夹</button>
-        <button id="clear-button">清空已完成</button>
-        <button id="reconfigure-button">重新配置模型</button>
-      </div>
+        <div id="settings-model">
+          <div class="card">
+            <h3>识别模型</h3>
+            <p class="card-desc">
+              应用、ffmpeg 和推理引擎已经装好了，只差模型文件。两种都可以，程序会自动识别：
+              <strong>全量模型</strong> <code>Qwen3-ASR-1.7B</code> 文件夹（约 4.5 GB，精度最高）；
+              <strong>GGUF 量化模型</strong>包含主模型和 <code>mmproj</code> 两个 <code>.gguf</code>
+              文件的文件夹（Q8_0 合计约 2.4 GB）。也可以选它们的上一级文件夹。
+            </p>
+            <div class="field">
+              <span class="field-label">模型文件夹</span>
+              <span class="field-value path-text" id="model-path">尚未配置</span>
+              <button id="pick-model-button" class="primary">选择…</button>
+            </div>
+            <div class="field">
+              <span class="field-label">当前模型</span>
+              <span class="field-value" id="model-description">未配置</span>
+            </div>
+            <div class="field">
+              <span class="field-label">显卡</span>
+              <span class="field-value" id="settings-gpu">检测中…</span>
+            </div>
+            <p class="status" id="model-status"></p>
+            <p class="card-desc">
+              还没有模型？全量版在 ModelScope 或 Hugging Face 下载
+              <code>Qwen/Qwen3-ASR-1.7B</code> 整个仓库；量化版在 Hugging Face 下载
+              <code>ggml-org/Qwen3-ASR-1.7B-GGUF</code> 里的 Q8_0 主模型和
+              mmproj 两个文件，放到同一个文件夹，然后在这里选择它。
+            </p>
+          </div>
+          <div class="card">
+            <h3>输出</h3>
+            <div class="field">
+              <span class="field-label">字幕格式</span>
+              <div class="chip-row" id="format-row">
+                <button class="chip" data-format="srt">SRT（通用）</button>
+                <button class="chip" data-format="vtt">VTT</button>
+                <button class="chip" data-format="txt">纯文本 TXT</button>
+              </div>
+            </div>
+            <div class="field">
+              <span class="field-label">覆盖已有字幕</span>
+              <label class="switch-label">
+                <input type="checkbox" id="overwrite-check" checked />
+                同名字幕直接覆盖（关掉则生成「名字 (1).srt」）
+              </label>
+            </div>
+          </div>
+        </div>
 
-
-      <section class="panel translation-panel">
-        <label class="toggle-row">
-          <input type="checkbox" id="translation-enabled" />
-          <span class="toggle-title">生成翻译字幕</span>
-          <span class="toggle-hint">识别完成后自动翻译，可生成译文或双语字幕</span>
-        </label>
-        <div id="translation-body" class="hidden">
-          <div class="form-grid">
-            <label>翻译成
-              <select id="target-language">
-                <option value="中文" data-code="zh">中文</option>
-                <option value="英语" data-code="en">英语</option>
-                <option value="日语" data-code="ja">日语</option>
-                <option value="韩语" data-code="ko">韩语</option>
-                <option value="粤语" data-code="yue">粤语</option>
-                <option value="法语" data-code="fr">法语</option>
-                <option value="德语" data-code="de">德语</option>
-                <option value="西班牙语" data-code="es">西班牙语</option>
-                <option value="葡萄牙语" data-code="pt">葡萄牙语</option>
-                <option value="意大利语" data-code="it">意大利语</option>
-                <option value="俄语" data-code="ru">俄语</option>
-                <option value="泰语" data-code="th">泰语</option>
-                <option value="越南语" data-code="vi">越南语</option>
-              </select>
-            </label>
-            <label>输出方式
-              <select id="output-mode">
-                <option value="bilingual">双语字幕（原文 + 译文）</option>
-                <option value="translated">仅译文字幕</option>
-              </select>
-            </label>
-            <label>翻译服务
+        <div id="settings-translation" class="hidden">
+          <div class="card">
+            <h3>翻译服务</h3>
+            <div class="field">
+              <span class="field-label">服务商</span>
               <select id="provider">
                 <option value="openai">OpenAI</option>
                 <option value="gemini">Gemini</option>
                 <option value="deepseek">DeepSeek</option>
                 <option value="custom">自定义（OpenAI 兼容）</option>
               </select>
-            </label>
-            <label>模型名称
-              <input type="text" id="translation-model" placeholder="例如 gpt-4o-mini" />
-            </label>
-            <label id="base-url-row" class="hidden">接口地址 Base URL
-              <input type="text" id="base-url" placeholder="https://example.com/v1" />
-            </label>
-            <label>API Key
-              <input type="password" id="api-key" placeholder="粘贴你的 API Key" autocomplete="off" />
-            </label>
+              <span class="field-label inline">模型</span>
+              <input type="text" id="translation-model" class="grow" placeholder="例如 gpt-4o-mini" />
+            </div>
+            <div class="field hidden" id="base-url-row">
+              <span class="field-label">接口地址</span>
+              <input type="text" id="base-url" class="grow" placeholder="https://example.com/v1" />
+            </div>
+            <div class="field">
+              <span class="field-label">API Key</span>
+              <input type="password" id="api-key" class="grow" placeholder="粘贴你的 API Key" autocomplete="off" />
+              <button id="test-translation-button">测试连接</button>
+            </div>
+            <p class="card-desc" id="api-key-status"></p>
+            <div class="field">
+              <span class="field-label">默认目标语言</span>
+              <select id="target-language" class="target-select"></select>
+              <span class="field-label inline">默认输出</span>
+              <div class="chip-row" id="mode-row-settings">
+                <button class="chip" data-mode="bilingual">双语字幕</button>
+                <button class="chip" data-mode="translated">仅译文</button>
+              </div>
+            </div>
+            <div class="field top">
+              <span class="field-label">自定义提示词</span>
+              <textarea id="translation-prompt" rows="6" class="grow"></textarea>
+            </div>
+            <p class="card-desc">提示词里的 {target_language} 会替换成目标语言。</p>
+            <div class="actions">
+              <button id="save-translation-button" class="primary">保存设置</button>
+              <button id="reset-prompt-button">恢复默认提示词</button>
+            </div>
+            <p class="status" id="translation-status"></p>
           </div>
-          <p id="api-key-status" class="check-desc"></p>
-          <label class="prompt-label">翻译提示词（可修改，{target_language} 会替换成目标语言）
-            <textarea id="translation-prompt" rows="7"></textarea>
-          </label>
-          <div class="actions">
-            <button id="save-translation-button" class="primary">保存翻译设置</button>
-            <button id="test-translation-button">测试连接</button>
-            <button id="reset-prompt-button">恢复默认提示词</button>
-          </div>
-          <p id="translation-status" class="status"></p>
         </div>
+
+        <details class="log-details">
+          <summary>运行日志</summary>
+          <pre id="log"></pre>
+        </details>
       </section>
-
-      <details class="advanced">
-        <summary>高级设置（一般不用改）</summary>
-        <label>字幕格式
-          <select id="format-select">
-            <option value="srt" selected>SRT（通用）</option>
-            <option value="vtt">VTT</option>
-            <option value="txt">纯文本 TXT</option>
-          </select>
-        </label>
-        <label><input type="checkbox" id="overwrite-check" checked /> 覆盖同名字幕</label>
-      </details>
-    </section>
-
-    <details class="log-details">
-      <summary>运行日志</summary>
-      <pre id="log"></pre>
-    </details>
-  </main>
+    </main>
+  </div>
   <script src="main.js"></script>
 </body>
 </html>
