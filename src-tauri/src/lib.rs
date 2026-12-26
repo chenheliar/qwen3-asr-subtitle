@@ -253,6 +253,7 @@ fn load_engine(
             "message": "正在把模型加载到显卡（第一次需要几十秒）…",
         }),
     );
+    config::ensure_tokenizer_json(model_path)?;
     let device = best_device();
     let engine = AsrInference::load(model_path, device)
         .map_err(|e| format!("模型加载失败，请确认模型文件夹完整：{e}"))?;
@@ -598,4 +599,36 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod real_model_tests {
+    /// Real-model check, run manually:
+    /// MODEL_DIR=... SAMPLE_WAV=... \
+    ///   cargo test --lib safetensors_real_model -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn safetensors_real_model_transcribes_speech() {
+        use std::path::PathBuf;
+        let model_dir = PathBuf::from(std::env::var("MODEL_DIR").unwrap());
+        let wav = PathBuf::from(std::env::var("SAMPLE_WAV").unwrap());
+        let samples = crate::pipeline::read_wav_samples(&wav).unwrap();
+        crate::config::ensure_tokenizer_json(&model_dir).unwrap();
+        let engine =
+            qwen3_asr::AsrInference::load(&model_dir, qwen3_asr::best_device())
+                .unwrap();
+        let options = qwen3_asr::TranscribeOptions::default()
+            .with_language("english".to_string())
+            .with_max_new_tokens(256);
+        let result = engine.transcribe_samples(&samples, options).unwrap();
+        println!(
+            "Safetensors transcript [{}]: {}",
+            result.language, result.text
+        );
+        assert!(
+            result.text.to_lowercase().contains("fox"),
+            "unexpected transcript: {}",
+            result.text
+        );
+    }
 }

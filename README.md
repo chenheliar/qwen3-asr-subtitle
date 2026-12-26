@@ -7,12 +7,18 @@
 
 1. 从 GitHub Actions 的构建产物（或 Releases）下载 Windows 安装包，双击安装。
    安装包里已经带好全部运行组件，包括 **ffmpeg**，不需要装 Python 或其他东西。
-2. 第一次打开时，点「选择模型文件夹」，选中你下载好的
-   **Qwen3-ASR-1.7B** 模型文件夹（里面有 `config.json`、`tokenizer.json`、
-   `model.safetensors`），也可以选它的上一级文件夹。配置只做这一次。
-   - 还没有模型：在 [ModelScope](https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B)
-     或 [Hugging Face](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) 下载
-     `Qwen/Qwen3-ASR-1.7B` 整个仓库（约 4.5 GB）到电脑上。
+2. 第一次打开时，点「选择模型文件夹」，选中模型所在的文件夹（也可以选它的
+   上一级文件夹），程序会自动识别是哪一种。配置只做这一次。
+   - **全量模型**（精度最高）：`Qwen3-ASR-1.7B` 文件夹，里面有
+     `config.json` 和 safetensors 权重分片，约 4.5 GB。
+     在 [ModelScope](https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B) 或
+     [Hugging Face](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) 下载整个仓库。
+   - **GGUF 量化模型**（体积小）：文件夹里有主模型 `.gguf` 和
+     `mmproj` 开头的 `.gguf` 两个文件。例如
+     [ggml-org/Qwen3-ASR-1.7B-GGUF](https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF)
+     的 Q8_0 版：`Qwen3-ASR-1.7B-Q8_0.gguf`（2.02 GB）+
+     `mmproj-Qwen3-ASR-1.7B-Q8_0.gguf`（339 MB），精度接近全量；
+     同仓库的 BF16 版也可以。
 3. 选好视频语言（中文 / 英文 / 日语 / 自动检测…），把视频拖进窗口，
    等进度走完，字幕就在视频旁边，播放器可自动加载。
 
@@ -43,7 +49,8 @@
 | 后端逻辑 | Rust（`src-tauri/src/`）：模型配置校验、文件选择、任务调度、取消 |
 | 抽音轨 / 静音检测 | 安装包内置的 **ffmpeg**（Tauri `externalBin` sidecar），由 Rust 调用 |
 | 分段 | Rust 按静音切分语音段（最长 10 秒，长段在最安静处切开） |
-| 语音识别 | [`qwen3-asr`](https://docs.rs/crate/qwen3-asr) 纯 Rust 引擎（candle），Windows 版启用 CUDA 显卡加速 |
+| 语音识别（全量） | [`qwen3-asr`](https://docs.rs/crate/qwen3-asr) 纯 Rust 引擎（candle），Windows 版启用 CUDA 显卡加速 |
+| 语音识别（GGUF） | 安装包内置 llama.cpp Vulkan 版（`src-tauri/src/llama.rs` 调用其本地服务），跑 ggml-org 布局的 GGUF 主模型 + mmproj 对 |
 | 字幕生成 | Rust 断句 + SRT/VTT/TXT 渲染（`src-tauri/src/subtitle.rs`） |
 | 翻译 | Rust 调用 OpenAI / Gemini / DeepSeek / OpenAI 兼容接口（`src-tauri/src/translate.rs`），提示词可改，输出译文或双语字幕 |
 | 模型文件 | 不打包，用户首次打开时配置本地文件夹，路径会被记住 |
@@ -57,7 +64,7 @@
 **Build Windows installer**，流水线会：
 
 1. 安装 Rust 和 CUDA Toolkit 12.8；
-2. 下载 LGPL 静态版 ffmpeg 并放入 `src-tauri/binaries/` 打包进安装包；
+2. 下载 LGPL 静态版 ffmpeg 和 llama.cpp Vulkan 版，打包进安装包；
 3. 生成应用图标，跑 Rust 单元测试；
 4. `cargo tauri build --features cuda --bundles nsis` 生成 NSIS 安装包；
 5. 上传为构建产物 `qwen3-asr-subtitle-windows-installer`；

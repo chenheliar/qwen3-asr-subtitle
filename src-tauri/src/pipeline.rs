@@ -344,8 +344,8 @@ mod tests {
 
     #[test]
     fn segments_follow_silences() {
-        let samples = vec![0.1f32; SAMPLE_RATE as usize * 30];
-        let segments = plan_segments(30.0, &[(8.0, 9.0), (17.0, 18.5)], &samples);
+        let samples = vec![0.1f32; SAMPLE_RATE as usize * 26];
+        let segments = plan_segments(26.0, &[(8.0, 9.0), (17.0, 18.5)], &samples);
         assert_eq!(segments.len(), 3);
         assert!((segments[0].end - 8.0).abs() < 0.01);
         assert!((segments[2].start - 18.5).abs() < 0.01);
@@ -363,8 +363,59 @@ mod tests {
 
     #[test]
     fn short_gaps_merge() {
-        let samples = vec![0.1f32; SAMPLE_RATE as usize * 12];
-        let segments = plan_segments(12.0, &[(4.0, 4.4)], &samples);
+        let samples = vec![0.1f32; SAMPLE_RATE as usize * 9];
+        let segments = plan_segments(9.0, &[(4.0, 4.4)], &samples);
         assert_eq!(segments.len(), 1);
     }
+
+    #[test]
+    fn ffmpeg_pipeline_end_to_end() {
+        let ffmpeg = Path::new("/usr/bin/ffmpeg");
+        if !ffmpeg.is_file() {
+            eprintln!("ffmpeg not available, skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "qwen3-asr-pipeline-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("clip.mp4");
+        // 3s tone, 2s silence, 3s tone, with a video track.
+        let status = Command::new(ffmpeg)
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=8:size=320x240:rate=10",
+                "-f", "lavfi", "-i",
+                r"aevalsrc=sin(2*PI*440*t)*between(t\,0\,3)+sin(2*PI*660*t)*between(t\,5\,8):d=8:s=16000",
+                "-map", "0:v", "-map", "1:a", "-shortest",
+            ])
+            .arg(&media)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg fixture generation failed");
+
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0usize;
+        let mut fake = |_samples: &[f32], _lang: Option<&str>| {
+            calls += 1;
+            Ok((format!("第{calls}段台词"), "Chinese".to_string()))
+        };
+        let outcome = transcribe_file(
+            ffmpeg,
+            &mut fake,
+            &media,
+            Some("Chinese"),
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(calls >= 2, "expected at least 2 segments, got {calls}");
+        assert_eq!(outcome.detected_language, "Chinese");
+        assert!(!outcome.cues.is_empty());
+        assert!(outcome.cues[0].start < 1.0);
+        assert!(outcome.cues.last().unwrap().end > 6.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

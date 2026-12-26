@@ -54,7 +54,12 @@ pub fn save_config(app_data_dir: &Path, config: &AppConfig) -> Result<(), String
 }
 
 fn is_safetensors_dir(path: &Path) -> bool {
-    if !path.join("config.json").is_file() || !path.join("tokenizer.json").is_file() {
+    // The official Qwen3-ASR repos ship vocab.json + merges.txt +
+    // tokenizer_config.json instead of tokenizer.json; the latter is
+    // reconstructed on first load (see ensure_tokenizer_json).
+    let has_tokenizer = path.join("tokenizer.json").is_file()
+        || (path.join("vocab.json").is_file() && path.join("merges.txt").is_file());
+    if !path.join("config.json").is_file() || !has_tokenizer {
         return false;
     }
     if path.join("model.safetensors").is_file() {
@@ -180,12 +185,109 @@ pub fn validate_model_dir(selected: &Path) -> Result<ModelSource, String> {
     }
     Err(
         "这个文件夹里没找到模型文件。请选择以下任意一种：\n\
-         1. 全量模型文件夹（包含 config.json、tokenizer.json、model.safetensors）；\n\
+         1. 全量模型文件夹（包含 config.json 和 model.safetensors 分片）；\n\
          2. GGUF 量化模型文件夹（包含主模型 .gguf 和 mmproj 开头的 .gguf 两个文件，\
          例如 ggml-org/Qwen3-ASR-1.7B-GGUF 的 Q8_0 版本）；\n\
          也可以选它们的上一级文件夹。"
             .to_string(),
     )
+}
+
+
+/// The inference engine loads `tokenizer.json`, but the official
+/// Qwen3-ASR repositories do not ship one. Reconstruct it from
+/// vocab.json + merges.txt + tokenizer_config.json and write it into
+/// the model folder (once).
+pub fn ensure_tokenizer_json(model_dir: &Path) -> Result<(), String> {
+    let target = model_dir.join("tokenizer.json");
+    if target.is_file() {
+        return Ok(());
+    }
+    let vocab_text = fs::read_to_string(model_dir.join("vocab.json"))
+        .map_err(|e| format!("模型文件夹缺少 vocab.json：{e}"))?;
+    let merges_text = fs::read_to_string(model_dir.join("merges.txt"))
+        .map_err(|e| format!("模型文件夹缺少 merges.txt：{e}"))?;
+    let tok_config_text =
+        fs::read_to_string(model_dir.join("tokenizer_config.json")).unwrap_or_default();
+    let vocab: serde_json::Value =
+        serde_json::from_str(&vocab_text).map_err(|e| format!("vocab.json 解析失败：{e}"))?;
+    let merges: Vec<&str> = merges_text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .collect();
+    let tok_config: serde_json::Value =
+        serde_json::from_str(&tok_config_text).unwrap_or(serde_json::json!({}));
+    let mut added_tokens: Vec<serde_json::Value> = Vec::new();
+    if let Some(decoder_map) = tok_config["added_tokens_decoder"].as_object() {
+        let mut entries: Vec<(u64, &serde_json::Value)> = decoder_map
+            .iter()
+            .filter_map(|(k, v)| k.parse::<u64>().ok().map(|id| (id, v)))
+            .collect();
+        entries.sort_by_key(|(id, _)| *id);
+        for (id, v) in entries {
+            added_tokens.push(serde_json::json!({
+                "id": id,
+                "content": v["content"],
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": v["special"],
+            }));
+        }
+    }
+    let tokenizer_json = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added_tokens,
+        "normalizer": {"type": "NFC"},
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},
+                    "behavior": "Isolated",
+                    "invert": false
+                },
+                {
+                    "type": "ByteLevel",
+                    "add_prefix_space": false,
+                    "trim_offsets": false,
+                    "use_regex": false
+                }
+            ]
+        },
+        "post_processor": {
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "trim_offsets": false,
+            "use_regex": false
+        },
+        "decoder": {
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "trim_offsets": false,
+            "use_regex": false
+        },
+        "model": {
+            "type": "BPE",
+            "dropout": null,
+            "unk_token": null,
+            "continuing_subword_prefix": "",
+            "end_of_word_suffix": "",
+            "fuse_unk": false,
+            "byte_fallback": false,
+            "ignore_merges": false,
+            "vocab": vocab,
+            "merges": merges
+        }
+    });
+    let bytes = serde_json::to_vec(&tokenizer_json).map_err(|e| e.to_string())?;
+    fs::write(&target, bytes).map_err(|e| {
+        format!("无法在模型文件夹生成 tokenizer.json（文件夹可能只读）：{e}")
+    })
 }
 
 pub fn configured_model(app_data_dir: &Path) -> Option<ModelSource> {

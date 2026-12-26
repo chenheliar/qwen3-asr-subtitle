@@ -103,6 +103,7 @@ pub fn render_prompt(template: &str, target_language: &str) -> String {
 
 fn http_client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(180))
         .build()
         .map_err(|e| format!("无法创建网络客户端：{e}"))
@@ -407,6 +408,64 @@ mod tests {
         assert_eq!(merged[0].text, "Hello\n你好");
         let merged = merge_cues(&cues, &["你好".to_string()], "translated");
         assert_eq!(merged[0].text, "你好");
+    }
+
+    #[test]
+    fn translate_cues_against_mock_server() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // Read headers, then the body per Content-Length.
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 { break; }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                        for line in headers.lines() {
+                            if let Some(v) = line.strip_prefix("content-length:") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                if let Some(start) = header_end {
+                    if buf.len() >= start + content_length { break; }
+                }
+            }
+            let request = String::from_utf8_lossy(&buf).to_string();
+            assert!(request.to_lowercase().contains("authorization:"), "{request}");
+            assert!(request.contains("翻译成英语"), "prompt rendered: {request}");
+            let body = r#"{"choices":[{"message":{"content":"{\"translations\":[\"Hello\",\"World\"]}"}}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                body.len(), body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        let settings = TranslationSettings {
+            enabled: true,
+            provider: "custom".to_string(),
+            model: "mock-model".to_string(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            target_language: "英语".to_string(),
+            ..Default::default()
+        };
+        let cues = vec![cue("你好"), cue("世界")];
+        let cancel = AtomicBool::new(false);
+        let translated =
+            translate_cues(&settings, "test-key", &cues, &cancel, |_, _| {}).unwrap();
+        assert_eq!(translated, vec!["Hello", "World"]);
+        server.join().unwrap();
     }
 
     #[test]
