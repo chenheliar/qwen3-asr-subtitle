@@ -60,13 +60,14 @@
         <div class="drop-zone" id="drop-f1">
           <p class="drop-title">把视频拖到这里</p>
           <p class="drop-hint">松手后自动开始 · 也可以点击选择文件<br />
-          支持 MP4 / MKV / MOV / AVI / WebM 及常见音频格式，可一次拖多个</p>
+          支持 MP4 / MKV / MOV / AVI / WebM 及常见音频格式，可一次拖多个，也可以拖整个文件夹</p>
         </div>
         <ul class="queue" id="queue-f1"></ul>
         <div class="progress-bar"><div class="progress-fill" id="progress-f1"></div></div>
         <p class="status" id="status-f1">就绪。第一次生成会先把模型加载到显卡，需要等几十秒。</p>
         <div class="actions">
           <button class="primary" id="choose-f1">选择视频</button>
+          <button id="choose-folder-f1">选择文件夹</button>
           <button id="cancel-f1" disabled>取消</button>
           <button id="open-f1">打开字幕所在文件夹</button>
           <button id="clear-f1">清空已完成</button>
@@ -109,13 +110,14 @@
         <div class="drop-zone" id="drop-f2">
           <p class="drop-title">把视频拖到这里</p>
           <p class="drop-hint">松手后自动开始 · 也可以点击选择文件<br />
-          支持 MP4 / MKV / MOV / AVI / WebM 及常见音频格式，可一次拖多个</p>
+          支持 MP4 / MKV / MOV / AVI / WebM 及常见音频格式，可一次拖多个，也可以拖整个文件夹</p>
         </div>
         <ul class="queue" id="queue-f2"></ul>
         <div class="progress-bar"><div class="progress-fill" id="progress-f2"></div></div>
         <p class="status" id="status-f2">就绪。</p>
         <div class="actions">
           <button class="primary" id="choose-f2">选择视频</button>
+          <button id="choose-folder-f2">选择文件夹</button>
           <button id="cancel-f2" disabled>取消</button>
           <button id="open-f2">打开字幕所在文件夹</button>
           <button id="clear-f2">清空已完成</button>
@@ -138,13 +140,14 @@
         <div class="drop-zone" id="drop-f3">
           <p class="drop-title">把字幕文件拖到这里</p>
           <p class="drop-hint">松手后自动开始翻译 · 也可以点击选择文件<br />
-          支持 .srt / .vtt，可一次拖多个</p>
+          支持 .srt / .vtt / .ass，可一次拖多个，也可以拖整个文件夹</p>
         </div>
         <ul class="queue" id="queue-f3"></ul>
         <div class="progress-bar"><div class="progress-fill" id="progress-f3"></div></div>
         <p class="status" id="status-f3">就绪。</p>
         <div class="actions">
           <button class="primary" id="choose-f3">选择字幕文件</button>
+          <button id="choose-folder-f3">选择文件夹</button>
           <button id="cancel-f3" disabled>取消</button>
           <button id="open-f3">打开字幕所在文件夹</button>
           <button id="clear-f3">清空已完成</button>
@@ -191,14 +194,36 @@
             </p>
           </div>
           <div class="card">
+            <h3>识别</h3>
+            <div class="field">
+              <span class="field-label">静音切分灵敏度</span>
+              <div class="chip-row" id="silence-row">
+                <button class="chip" data-silence="quiet">安静环境</button>
+                <button class="chip" data-silence="standard">标准</button>
+                <button class="chip" data-silence="noisy">嘈杂环境</button>
+              </div>
+            </div>
+            <p class="card-desc">安静环境切分更细，适合录音棚/播客；嘈杂环境阈值更高，适合带背景音乐或噪音的视频。改完下次生成生效。</p>
+          </div>
+          <div class="card">
             <h3>输出</h3>
             <div class="field">
               <span class="field-label">字幕格式</span>
               <div class="chip-row" id="format-row">
                 <button class="chip" data-format="srt">SRT（通用）</button>
                 <button class="chip" data-format="vtt">VTT</button>
+                <button class="chip" data-format="ass">ASS（带样式）</button>
                 <button class="chip" data-format="txt">纯文本 TXT</button>
               </div>
+            </div>
+            <div class="field">
+              <span class="field-label">输出位置</span>
+              <div class="chip-row" id="output-dir-row">
+                <button class="chip" data-output-dir="beside">原文件旁边</button>
+                <button class="chip" data-output-dir="custom">指定文件夹</button>
+              </div>
+              <span class="field-value path-text" id="output-dir-path"></span>
+              <button id="pick-output-dir">选择…</button>
             </div>
             <div class="field">
               <span class="field-label">覆盖已有字幕</span>
@@ -243,6 +268,18 @@
                 <button class="chip" data-mode="translated">仅译文</button>
               </div>
             </div>
+            <div class="field">
+              <span class="field-label">双语顺序</span>
+              <div class="chip-row" id="order-row">
+                <button class="chip" data-order="original_first">原文在上</button>
+                <button class="chip" data-order="translation_first">译文在上</button>
+              </div>
+            </div>
+            <div class="field top">
+              <span class="field-label">术语表</span>
+              <textarea id="glossary" rows="4" class="grow" placeholder="一行一条：原文=译文，例如&#10;ChatGPT=ChatGPT&#10;Qwen=通义千问"></textarea>
+            </div>
+            <p class="card-desc">术语表会注入翻译提示词强制对照译法；识别结果也会统一成术语表的原文写法（如大小写）。</p>
             <div class="field top">
               <span class="field-label">自定义提示词</span>
               <textarea id="translation-prompt" rows="6" class="grow"></textarea>
@@ -262,6 +299,22 @@
         </details>
       </section>
     </main>
+
+    <!-- Subtitle preview / editor drawer -->
+    <aside class="editor hidden" id="editor">
+      <div class="editor-head">
+        <div>
+          <h2 id="editor-title">字幕预览</h2>
+          <p class="editor-path" id="editor-path"></p>
+        </div>
+        <button id="editor-close">关闭</button>
+      </div>
+      <div class="editor-list" id="editor-list"></div>
+      <div class="actions editor-actions">
+        <button class="primary" id="editor-save">保存修改</button>
+        <span class="status" id="editor-status"></span>
+      </div>
+    </aside>
   </div>
   <script src="main.js"></script>
 </body>

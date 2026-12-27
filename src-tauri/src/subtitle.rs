@@ -1,6 +1,8 @@
-//! Subtitle cue shaping and rendering (SRT / VTT / TXT).
+//! Subtitle cue shaping and rendering (SRT / VTT / TXT / ASS).
 
-#[derive(Debug, Clone, PartialEq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Cue {
     pub start: f64,
     pub end: f64,
@@ -30,8 +32,12 @@ pub fn clean_text(raw: &str) -> String {
 }
 
 /// Split one recognised segment into readable cues. Long segments are
-/// split at sentence punctuation first, then by length, with the time
-/// range distributed proportionally to character count.
+/// split at sentence punctuation first, then by length. Time is
+/// distributed by a speech-weight estimate: characters plus a pause
+/// weight after sentence-ending punctuation (speakers pause there, so
+/// the following cue should start a little later than a pure
+/// character-count share would put it). Cues never overlap and keep a
+/// small minimum gap.
 pub fn segment_to_cues(start: f64, end: f64, text: &str) -> Vec<Cue> {
     let text = clean_text(text);
     if text.is_empty() || end <= start {
@@ -41,25 +47,44 @@ pub fn segment_to_cues(start: f64, end: f64, text: &str) -> Vec<Cue> {
     if parts.len() == 1 {
         return vec![Cue { start, end: end.max(start + 0.4), text }];
     }
-    let total_chars: usize = parts.iter().map(|p| p.chars().count()).sum();
+    const MIN_GAP: f64 = 0.04;
+    let weights: Vec<f64> = parts.iter().map(|p| speech_weight(p)).collect();
+    let total_weight: f64 = weights.iter().sum();
     let duration = end - start;
     let mut cues = Vec::new();
     let mut cursor = start;
     for (i, part) in parts.iter().enumerate() {
-        let share = part.chars().count() as f64 / total_chars.max(1) as f64;
+        let share = weights[i] / total_weight.max(1.0);
         let cue_end = if i + 1 == parts.len() {
             end
         } else {
             (cursor + duration * share).min(end - 0.4)
         };
-        cues.push(Cue {
-            start: cursor,
-            end: cue_end.max(cursor + 0.4),
-            text: part.clone(),
-        });
-        cursor = cue_end;
+        let cue_end = cue_end.max(cursor + 0.4).min(end.max(cursor + 0.4));
+        cues.push(Cue { start: cursor, end: cue_end, text: part.clone() });
+        // Next cue starts after a tiny gap so players do not merge them.
+        cursor = (cue_end + MIN_GAP).min(end);
+        if cursor >= end && i + 1 < parts.len() {
+            cursor = cue_end;
+        }
     }
     cues
+}
+
+/// Estimated speaking time weight: one unit per character, extra for
+/// pauses after punctuation and for digits/letters read slowly.
+fn speech_weight(text: &str) -> f64 {
+    let mut weight: f64 = 0.0;
+    for ch in text.chars() {
+        weight += match ch {
+            '。' | '！' | '？' | '!' | '?' | '…' => 4.0,
+            '，' | '、' | '；' | '：' | ',' | ';' | ':' => 2.0,
+            ' ' => 0.5,
+            c if c.is_ascii_alphanumeric() => 0.6,
+            _ => 1.0,
+        };
+    }
+    weight.max(1.0)
 }
 
 fn split_text(text: &str, max_chars: usize) -> Vec<String> {
@@ -147,10 +172,50 @@ pub fn render_txt(cues: &[Cue]) -> String {
     out
 }
 
+pub fn render_ass(cues: &[Cue]) -> String {
+    let mut out = String::from(
+        "[Script Info]\n\
+         Title: 视频字幕生成器\n\
+         ScriptType: v4.00+\n\
+         PlayResX: 1920\n\
+         PlayResY: 1080\n\
+         ScaledBorderAndShadow: yes\n\n\
+         [V4+ Styles]\n\
+         Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Default,Microsoft YaHei,54,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2.5,0.5,2,60,60,48,1\n\n\
+         [Events]\n\
+         Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+    );
+    for cue in cues {
+        let text = cue
+            .text
+            .replace('{', "(")
+            .replace('}', ")")
+            .replace('\n', "\\N");
+        out.push_str(&format!(
+            "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
+            format_ass_timestamp(cue.start),
+            format_ass_timestamp(cue.end),
+            text
+        ));
+    }
+    out
+}
+
+fn format_ass_timestamp(seconds: f64) -> String {
+    let centis = (seconds.max(0.0) * 100.0).round() as u64;
+    let hours = centis / 360_000;
+    let minutes = (centis % 360_000) / 6_000;
+    let secs = (centis % 6_000) / 100;
+    let cs = centis % 100;
+    format!("{hours}:{minutes:02}:{secs:02}.{cs:02}")
+}
+
 pub fn render(cues: &[Cue], format: &str) -> String {
     match format {
         "vtt" => render_vtt(cues),
         "txt" => render_txt(cues),
+        "ass" => render_ass(cues),
         _ => render_srt(cues),
     }
 }
@@ -223,6 +288,43 @@ mod tests {
     }
 
     #[test]
+    fn ass_render_parse_roundtrip() {
+        let cues = vec![
+            Cue { start: 1.0, end: 2.5, text: "Hello, world".into() },
+            Cue { start: 3661.25, end: 3663.0, text: "你好\n世界".into() },
+        ];
+        let rendered = render_ass(&cues);
+        assert!(rendered.contains("[Events]"));
+        assert!(rendered.contains("Dialogue: 0,0:00:01.00,0:00:02.50"));
+        assert!(rendered.contains("你好\\N世界"));
+        assert_eq!(parse_subtitles(&rendered, "ass"), cues);
+        assert_eq!(parse_subtitles(&rendered, ""), cues);
+    }
+
+    #[test]
+    fn parse_ass_strips_override_tags() {
+        let content = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\an8}Top text\\Nsecond line\n";
+        let cues = parse_ass(content);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "Top text\nsecond line");
+    }
+
+    #[test]
+    fn weighted_timing_no_overlap_and_pause_weight() {
+        // First sentence ends with a full stop: it should get more
+        // than its pure character share, and cues must not overlap.
+        let text = "这是一个比较长的句子用来测试时间分配。短。";
+        let cues = segment_to_cues(0.0, 10.0, &text.repeat(4));
+        assert!(cues.len() > 1);
+        for pair in cues.windows(2) {
+            assert!(pair[1].start >= pair[0].end, "overlap: {pair:?}");
+            assert!(pair[0].end > pair[0].start);
+        }
+        assert!((cues.last().unwrap().end - 10.0).abs() < 0.001);
+        assert!(speech_weight("你好。") > speech_weight("你好你"));
+    }
+
+    #[test]
     fn srt_rendering() {
         let cues = vec![Cue { start: 1.0, end: 2.5, text: "你好".into() }];
         assert!(render_srt(&cues).contains("00:00:01,000 --> 00:00:02,500"));
@@ -230,13 +332,16 @@ mod tests {
     }
 }
 
-/// Parse an SRT or VTT subtitle file into cues. Tolerant of BOM, CRLF,
+/// Parse an SRT, VTT or ASS subtitle file into cues. Tolerant of BOM, CRLF,
 /// missing sequence numbers, VTT headers / NOTE blocks, cue settings
 /// after the end timestamp, and multi-line cue text (kept as one cue,
 /// lines joined with a newline). `format` is "srt" or "vtt"; anything
 /// else is auto-detected from the WEBVTT header.
 pub fn parse_subtitles(content: &str, format: &str) -> Vec<Cue> {
     let content = content.trim_start_matches('\u{feff}');
+    if format == "ass" || content.contains("[Events]") && content.contains("Dialogue:") {
+        return parse_ass(content);
+    }
     let is_vtt = format == "vtt" || content.trim_start().starts_with("WEBVTT");
     let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
     let mut cues = Vec::new();
@@ -332,4 +437,77 @@ pub fn language_code(target_language: &str) -> String {
         other => return other.trim().to_lowercase(),
     }
     .to_string()
+}
+
+/// Parse ASS Dialogue lines. Handles the standard Format field order
+/// (and a custom one declared in the file), strips override tags
+/// `{...}` and converts `\\N` back to newlines.
+pub fn parse_ass(content: &str) -> Vec<Cue> {
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let mut fields: Vec<String> = [
+        "Layer", "Start", "End", "Style", "Name", "MarginL", "MarginR",
+        "MarginV", "Effect", "Text",
+    ]
+    .iter()
+    .map(|f| f.to_string())
+    .collect();
+    let mut in_events = false;
+    let mut cues = Vec::new();
+    for line in normalized.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_events = line.eq_ignore_ascii_case("[Events]");
+            continue;
+        }
+        if !in_events {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Format:") {
+            fields = rest.split(',').map(|f| f.trim().to_string()).collect();
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("Dialogue:") else {
+            continue;
+        };
+        // Text is the last field and may itself contain commas.
+        let parts: Vec<&str> = rest.splitn(fields.len(), ',').collect();
+        if parts.len() < fields.len() {
+            continue;
+        }
+        let get = |name: &str| -> &str {
+            fields
+                .iter()
+                .position(|f| f.eq_ignore_ascii_case(name))
+                .map(|i| parts[i].trim())
+                .unwrap_or("")
+        };
+        let (Some(start), Some(end)) =
+            (parse_timestamp(get("Start")), parse_timestamp(get("End")))
+        else {
+            continue;
+        };
+        let text = strip_ass_tags(get("Text"))
+            .replace("\\N", "\n")
+            .replace("\\n", "\n")
+            .replace("\\h", " ");
+        let text = text.trim().to_string();
+        if !text.is_empty() && end > start {
+            cues.push(Cue { start, end, text });
+        }
+    }
+    cues
+}
+
+fn strip_ass_tags(line: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in line.chars() {
+        match ch {
+            '{' => in_tag = true,
+            '}' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
 }

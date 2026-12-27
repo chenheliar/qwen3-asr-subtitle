@@ -13,6 +13,54 @@ use std::path::{Path, PathBuf};
 pub struct AppConfig {
     pub model_path: Option<String>,
     pub translation: TranslationSettings,
+    pub recognition: RecognitionSettings,
+}
+
+/// Recognition/output preferences from the settings page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecognitionSettings {
+    /// Silence-detection sensitivity: "quiet" | "standard" | "noisy".
+    pub silence_profile: String,
+    /// "beside" (next to the source file) | "custom" folder.
+    pub output_dir_mode: String,
+    pub output_dir: Option<String>,
+}
+
+impl Default for RecognitionSettings {
+    fn default() -> Self {
+        Self {
+            silence_profile: "standard".to_string(),
+            output_dir_mode: "beside".to_string(),
+            output_dir: None,
+        }
+    }
+}
+
+impl RecognitionSettings {
+    /// (silencedetect noise threshold dB, minimum silence seconds)
+    pub fn silence_params(&self) -> (f64, f64) {
+        match self.silence_profile.as_str() {
+            "quiet" => (-45.0, 0.3),
+            "noisy" => (-28.0, 0.45),
+            _ => (-35.0, 0.35),
+        }
+    }
+
+    /// Directory subtitles are written to for a source file.
+    pub fn output_dir_for(&self, source: &Path) -> PathBuf {
+        if self.output_dir_mode == "custom" {
+            if let Some(dir) = &self.output_dir {
+                if !dir.trim().is_empty() {
+                    return PathBuf::from(dir);
+                }
+            }
+        }
+        source
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
 }
 
 // API keys live in the OS credential store (Windows Credential Manager),
@@ -342,6 +390,36 @@ mod tests {
             ModelSource::Safetensors(_)
         ));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recognition_settings_defaults_and_output_dir() {
+        let settings = RecognitionSettings::default();
+        assert_eq!(settings.silence_params(), (-35.0, 0.35));
+        let quiet = RecognitionSettings {
+            silence_profile: "quiet".into(),
+            ..Default::default()
+        };
+        assert_eq!(quiet.silence_params(), (-45.0, 0.3));
+        let noisy = RecognitionSettings {
+            silence_profile: "noisy".into(),
+            ..Default::default()
+        };
+        assert_eq!(noisy.silence_params(), (-28.0, 0.45));
+        let source = Path::new("/videos/movie.mkv");
+        assert_eq!(settings.output_dir_for(source), PathBuf::from("/videos"));
+        let custom = RecognitionSettings {
+            output_dir_mode: "custom".into(),
+            output_dir: Some("/subs".into()),
+            ..Default::default()
+        };
+        assert_eq!(custom.output_dir_for(source), PathBuf::from("/subs"));
+        // Old config files without the new fields still load.
+        let old: AppConfig =
+            serde_json::from_str(r#"{"model_path":"/m"}"#).unwrap();
+        assert_eq!(old.recognition.silence_profile, "standard");
+        assert_eq!(old.translation.glossary, "");
+        assert_eq!(old.translation.bilingual_order, "original_first");
     }
 
     #[test]

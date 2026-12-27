@@ -11,7 +11,7 @@ mod pipeline;
 mod subtitle;
 mod translate;
 
-use config::ModelSource;
+use config::{ModelSource, RecognitionSettings};
 use qwen3_asr::{best_device, AsrInference, TranscribeOptions};
 use translate::TranslationSettings;
 use serde::Serialize;
@@ -22,10 +22,28 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Default)]
 struct AppState {
-    /// Cached engine plus the model path it was loaded from.
+    /// Resident safetensors engine plus the model path it loaded from.
+    /// Loaded in the background at startup / after configuration and
+    /// kept until the app exits or the model folder changes.
     engine: Mutex<Option<(PathBuf, Arc<AsrInference>)>>,
+    /// Resident GGUF llama.cpp server plus its (model, mmproj) paths.
+    llama: Mutex<Option<(PathBuf, PathBuf, Arc<Mutex<llama::LlamaServer>>)>>,
+    /// "unconfigured" | "loading" | "resident" | "error:<message>"
+    model_status: Mutex<String>,
+    /// Bumped whenever the model changes so a stale warmup thread
+    /// does not overwrite the new model's state.
+    warmup_generation: std::sync::atomic::AtomicU64,
     cancel: Arc<AtomicBool>,
     busy: AtomicBool,
+}
+
+fn set_model_status(app: &AppHandle, status: &str) {
+    let state = app.state::<AppState>();
+    *state.model_status.lock().unwrap() = status.to_string();
+    let _ = app.emit(
+        "model-status",
+        serde_json::json!({ "status": status }),
+    );
 }
 
 #[derive(Serialize)]
@@ -37,6 +55,8 @@ struct SetupState {
     model_description: Option<String>,
     /// Configured model folder as stored in config.
     model_path: Option<String>,
+    /// Resident-model status for the sidebar.
+    model_status: String,
 }
 
 #[derive(Serialize)]
@@ -69,7 +89,10 @@ fn llama_server_path(app: &AppHandle) -> Option<PathBuf> {
 }
 
 #[tauri::command]
-fn get_setup_state(app: AppHandle) -> Result<SetupState, String> {
+fn get_setup_state(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SetupState, String> {
     let data_dir = app_data_dir(&app)?;
     let configured = config::load_config(&data_dir).model_path;
     let model = config::configured_model(&data_dir);
@@ -79,7 +102,111 @@ fn get_setup_state(app: AppHandle) -> Result<SetupState, String> {
         model_description: model.as_ref().map(|m| m.describe()),
         asr_model_path: model.map(|m| m.describe()).or_else(|| configured.clone()),
         model_path: configured,
+        model_status: state.model_status.lock().unwrap().clone(),
     })
+}
+
+#[tauri::command]
+fn get_recognition_settings(app: AppHandle) -> Result<RecognitionSettings, String> {
+    let data_dir = app_data_dir(&app)?;
+    Ok(config::load_config(&data_dir).recognition)
+}
+
+#[tauri::command]
+fn save_recognition_settings(
+    app: AppHandle,
+    settings: RecognitionSettings,
+) -> Result<(), String> {
+    let data_dir = app_data_dir(&app)?;
+    let mut app_config = config::load_config(&data_dir);
+    app_config.recognition = settings;
+    config::save_config(&data_dir, &app_config)
+}
+
+/// Pick a folder (output directory / batch input).
+#[tauri::command]
+async fn pick_folder(title: String) -> Option<String> {
+    rfd::AsyncFileDialog::new()
+        .set_title(title)
+        .pick_folder()
+        .await
+        .map(|f| f.path().to_string_lossy().into_owned())
+}
+
+/// Expand dropped/selected paths: folders are walked recursively and
+/// filtered by kind ("media" | "subtitle"), sorted by file name.
+#[tauri::command]
+fn expand_paths(paths: Vec<String>, kind: String) -> Vec<String> {
+    let extensions: &[&str] = if kind == "subtitle" {
+        &["srt", "vtt", "ass"]
+    } else {
+        &[
+            "mp4", "mkv", "mov", "avi", "webm", "flv", "ts", "m2ts", "m4v",
+            "wmv", "mpg", "mpeg", "mp3", "wav", "m4a", "flac", "ogg", "aac",
+            "opus",
+        ]
+    };
+    pipeline::expand_paths(&paths, extensions)
+}
+
+#[tauri::command]
+fn probe_audio_tracks(
+    app: AppHandle,
+    path: String,
+) -> Vec<pipeline::AudioTrack> {
+    match ffmpeg_path(&app) {
+        Some(ffmpeg) => pipeline::probe_audio_tracks(&ffmpeg, Path::new(&path)),
+        None => Vec::new(),
+    }
+}
+
+#[derive(Serialize)]
+struct SubtitleFileView {
+    path: String,
+    format: String,
+    cues: Vec<subtitle::Cue>,
+}
+
+#[tauri::command]
+fn read_subtitle_file(path: String) -> Result<SubtitleFileView, String> {
+    let file = PathBuf::from(&path);
+    let format = file
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let bytes = std::fs::read(&file)
+        .map_err(|e| format!("读取字幕文件失败：{e}"))?;
+    let content = String::from_utf8_lossy(&bytes).into_owned();
+    let cues = if format == "txt" {
+        content
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .enumerate()
+            .map(|(i, l)| subtitle::Cue {
+                start: i as f64 * 2.0,
+                end: i as f64 * 2.0 + 2.0,
+                text: l.trim().to_string(),
+            })
+            .collect()
+    } else {
+        subtitle::parse_subtitles(&content, &format)
+    };
+    Ok(SubtitleFileView { path, format, cues })
+}
+
+#[tauri::command]
+fn save_subtitle_file(path: String, cues: Vec<subtitle::Cue>) -> Result<(), String> {
+    let file = PathBuf::from(&path);
+    let format = file
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_else(|| "srt".to_string());
+    let mut cues = cues;
+    cues.retain(|c| !c.text.trim().is_empty());
+    cues.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+    let content = subtitle::render(&cues, &format);
+    let bytes = [vec![0xEF, 0xBB, 0xBF], content.into_bytes()].concat();
+    std::fs::write(&file, bytes).map_err(|e| format!("保存字幕失败：{e}"))
 }
 
 #[tauri::command]
@@ -101,8 +228,10 @@ async fn pick_model_folder(
             app_config.model_path =
                 Some(source.stored_path().to_string_lossy().into_owned());
             config::save_config(&data_dir, &app_config)?;
-            // Force the engine to reload from the new location.
+            // Unload the old resident model and warm up the new one.
             *state.engine.lock().unwrap() = None;
+            *state.llama.lock().unwrap() = None;
+            warm_up_model(&app);
             Ok(Some(ModelPickResult {
                 ok: true,
                 message: "模型文件已配置好。".to_string(),
@@ -144,7 +273,7 @@ async fn pick_media_files() -> Vec<String> {
 async fn pick_subtitle_files() -> Vec<String> {
     let files = rfd::AsyncFileDialog::new()
         .set_title("选择字幕文件")
-        .add_filter("字幕", &["srt", "vtt"])
+        .add_filter("字幕", &["srt", "vtt", "ass"])
         .pick_files()
         .await;
     files
@@ -268,6 +397,7 @@ fn load_engine(
             return Ok(engine.clone());
         }
     }
+    set_model_status(app, "loading");
     let _ = app.emit(
         "transcription-event",
         serde_json::json!({
@@ -275,13 +405,109 @@ fn load_engine(
             "message": "正在把模型加载到显卡（第一次需要几十秒）…",
         }),
     );
-    config::ensure_tokenizer_json(model_path)?;
-    let device = best_device();
-    let engine = AsrInference::load(model_path, device)
-        .map_err(|e| format!("模型加载失败，请确认模型文件夹完整：{e}"))?;
-    let engine = Arc::new(engine);
-    *guard = Some((model_path.to_path_buf(), engine.clone()));
-    Ok(engine)
+    let loaded = config::ensure_tokenizer_json(model_path).and_then(|_| {
+        let device = best_device();
+        AsrInference::load(model_path, device)
+            .map_err(|e| format!("模型加载失败，请确认模型文件夹完整：{e}"))
+    });
+    match loaded {
+        Ok(engine) => {
+            let engine = Arc::new(engine);
+            *guard = Some((model_path.to_path_buf(), engine.clone()));
+            drop(guard);
+            set_model_status(app, "resident");
+            Ok(engine)
+        }
+        Err(message) => {
+            drop(guard);
+            set_model_status(app, &format!("error:{message}"));
+            Err(message)
+        }
+    }
+}
+
+fn load_llama(
+    state: &AppState,
+    app: &AppHandle,
+    model: &Path,
+    mmproj: &Path,
+) -> Result<Arc<Mutex<llama::LlamaServer>>, String> {
+    let mut guard = state.llama.lock().unwrap();
+    if let Some((m, p, server)) = guard.as_ref() {
+        if m == model && p == mmproj {
+            return Ok(server.clone());
+        }
+    }
+    set_model_status(app, "loading");
+    let binary = llama_server_path(app)
+        .ok_or_else(|| "安装包里缺少 llama.cpp 引擎，请重新安装应用。".to_string())?;
+    let _ = app.emit(
+        "transcription-event",
+        serde_json::json!({
+            "type": "log",
+            "message": "正在把 GGUF 量化模型加载到显卡…",
+        }),
+    );
+    match llama::LlamaServer::start(&binary, model, mmproj) {
+        Ok(server) => {
+            let server = Arc::new(Mutex::new(server));
+            *guard = Some((
+                model.to_path_buf(),
+                mmproj.to_path_buf(),
+                server.clone(),
+            ));
+            drop(guard);
+            set_model_status(app, "resident");
+            Ok(server)
+        }
+        Err(message) => {
+            drop(guard);
+            set_model_status(app, &format!("error:{message}"));
+            Err(message)
+        }
+    }
+}
+
+/// Preload the configured model in the background so it stays
+/// resident from startup (or configuration) until the app exits.
+/// Failures only update the status line; the first real job retries
+/// and surfaces the error then.
+fn warm_up_model(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let generation = state
+        .warmup_generation
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
+    let Ok(data_dir) = app_data_dir(app) else {
+        return;
+    };
+    let Some(source) = config::configured_model(&data_dir) else {
+        set_model_status(app, "unconfigured");
+        return;
+    };
+    set_model_status(app, "loading");
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let state = app_handle.state::<AppState>();
+        let result = match &source {
+            ModelSource::Safetensors(path) => {
+                load_engine(&state, path, &app_handle).map(|_| ())
+            }
+            ModelSource::Gguf { model, mmproj } => {
+                load_llama(&state, &app_handle, model, mmproj).map(|_| ())
+            }
+        };
+        // A newer warmup (model changed meanwhile) owns the status.
+        if state.warmup_generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        match result {
+            Ok(()) => set_model_status(&app_handle, "resident"),
+            Err(message) => {
+                set_model_status(&app_handle, &format!("error:{message}"))
+            }
+        }
+    });
 }
 
 fn unique_output(path: &Path) -> PathBuf {
@@ -298,7 +524,6 @@ fn unique_output(path: &Path) -> PathBuf {
     }
     unreachable!()
 }
-
 
 fn write_subtitle(
     path: &Path,
@@ -329,6 +554,7 @@ fn start_transcription(
     job_kind: String,
     target_language: Option<String>,
     output_mode: Option<String>,
+    audio_tracks: Option<std::collections::HashMap<String, usize>>,
 ) -> Result<(), String> {
     // "transcribe" = original subtitles only;
     // "transcribe_translate" = transcribe then translate.
@@ -336,7 +562,13 @@ fn start_transcription(
     if state.busy.swap(true, Ordering::SeqCst) {
         return Err("已有任务在运行。".to_string());
     }
-    let data_dir = app_data_dir(&app)?;
+    let data_dir = match app_data_dir(&app) {
+        Ok(dir) => dir,
+        Err(message) => {
+            state.busy.store(false, Ordering::SeqCst);
+            return Err(message);
+        }
+    };
     let Some(model_source) = config::configured_model(&data_dir) else {
         state.busy.store(false, Ordering::SeqCst);
         return Err("还没配置模型文件，请先选择模型文件夹。".to_string());
@@ -345,7 +577,9 @@ fn start_transcription(
         state.busy.store(false, Ordering::SeqCst);
         return Err("安装包里缺少 ffmpeg，请重新安装应用。".to_string());
     };
-    let mut translation = config::load_config(&data_dir).translation;
+    let app_config = config::load_config(&data_dir);
+    let recognition = app_config.recognition.clone();
+    let mut translation = app_config.translation;
     translation.enabled = translate_job;
     if let Some(target) = target_language {
         if !target.trim().is_empty() {
@@ -376,7 +610,6 @@ fn start_transcription(
     state.cancel.store(false, Ordering::SeqCst);
     let cancel = state.cancel.clone();
     let job_kind_event = job_kind.clone();
-    // Share the engine cache with the worker thread through the app state.
     let app_handle = app.clone();
     std::thread::spawn(move || {
         let state = app_handle.state::<AppState>();
@@ -389,9 +622,9 @@ fn start_transcription(
             }
             let _ = app_handle.emit("transcription-event", payload);
         };
-        // Build the segment transcriber for the configured model kind:
-        // full safetensors run on the pure-Rust candle engine, GGUF
-        // pairs run on the bundled llama.cpp server.
+        // Resident engine: safetensors run on the pure-Rust candle
+        // engine, GGUF pairs on the bundled llama.cpp server. Both are
+        // loaded once and reused across files and jobs.
         let mut transcribe_segment: Box<
             dyn FnMut(&[f32], Option<&str>) -> Result<(String, String), String>,
         > = match &model_source {
@@ -426,20 +659,12 @@ fn start_transcription(
                 }
             }
             ModelSource::Gguf { model, mmproj } => {
-                let started = llama_server_path(&app_handle)
-                    .ok_or_else(|| {
-                        "安装包里缺少 llama.cpp 引擎，请重新安装应用。".to_string()
-                    })
-                    .and_then(|binary| {
-                        emit(serde_json::json!({
-                            "type": "log",
-                            "message": "正在把 GGUF 量化模型加载到显卡…",
-                        }));
-                        llama::LlamaServer::start(&binary, model, mmproj)
-                    });
-                match started {
+                match load_llama(&state, &app_handle, model, mmproj) {
                     Ok(server) => Box::new(move |samples, language| {
-                        server.transcribe_segment(samples, language)
+                        server
+                            .lock()
+                            .unwrap()
+                            .transcribe_segment(samples, language)
                     }),
                     Err(message) => {
                         for file in &files {
@@ -476,11 +701,21 @@ fn start_transcription(
             let app_for_progress = app_handle.clone();
             let job_kind_progress = job_kind_event.clone();
             let translation_enabled = translation.enabled;
+            let (noise_db, min_silence) = recognition.silence_params();
+            let params = pipeline::TranscribeParams {
+                language: language_opt.map(|l| l.to_string()),
+                audio_track: audio_tracks
+                    .as_ref()
+                    .and_then(|map| map.get(file).copied())
+                    .unwrap_or(0),
+                silence_noise_db: noise_db,
+                silence_min_secs: min_silence,
+            };
             let outcome = pipeline::transcribe_file(
                 &ffmpeg,
                 &mut transcribe_segment,
                 &media,
-                language_opt,
+                &params,
                 &cancel,
                 move |percent, message| {
                     let _ = app_for_progress.emit(
@@ -500,8 +735,18 @@ fn start_transcription(
                 },
             );
             match outcome {
-                Ok(outcome) if !outcome.cues.is_empty() => {
-                    let parent = media.parent().unwrap_or_else(|| Path::new("."));
+                Ok(mut outcome) if !outcome.cues.is_empty() => {
+                    // Unify terminology spelling in the recognised text.
+                    if !translation.glossary.trim().is_empty() {
+                        for cue in &mut outcome.cues {
+                            cue.text = translate::apply_glossary_to_text(
+                                &cue.text,
+                                &translation.glossary,
+                            );
+                        }
+                    }
+                    let parent = recognition.output_dir_for(&media);
+                    let _ = std::fs::create_dir_all(&parent);
                     let stem = media.file_stem().unwrap_or_default().to_string_lossy();
                     let main_output = parent.join(format!("{stem}.{format}"));
 
@@ -542,6 +787,7 @@ fn start_transcription(
                                         &outcome.cues,
                                         &translated,
                                         &translation.output_mode,
+                                        &translation.bilingual_order,
                                     );
                                 }
                                 Err(message) => translation_error = Some(message),
@@ -633,7 +879,7 @@ fn start_transcription(
     Ok(())
 }
 
-/// Translate existing subtitle files (.srt / .vtt) without transcription.
+/// Translate existing subtitle files (.srt / .vtt / .ass).
 /// Output sits beside the input: movie.en.srt -> movie.en.zh.srt.
 #[tauri::command]
 fn start_subtitle_translation(
@@ -654,7 +900,9 @@ fn start_subtitle_translation(
             return Err(message);
         }
     };
-    let mut translation = config::load_config(&data_dir).translation;
+    let app_config = config::load_config(&data_dir);
+    let recognition = app_config.recognition.clone();
+    let mut translation = app_config.translation;
     translation.enabled = true;
     if !target_language.trim().is_empty() {
         translation.target_code = subtitle::language_code(&target_language);
@@ -699,11 +947,11 @@ fn start_subtitle_translation(
                 .extension()
                 .map(|e| e.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
-            if ext != "srt" && ext != "vtt" {
+            if ext != "srt" && ext != "vtt" && ext != "ass" {
                 failed += 1;
                 emit(serde_json::json!({
                     "type": "file_error", "file": file,
-                    "message": "只支持 .srt / .vtt 字幕文件。",
+                    "message": "只支持 .srt / .vtt / .ass 字幕文件。",
                 }));
                 continue;
             }
@@ -718,7 +966,15 @@ fn start_subtitle_translation(
                     continue;
                 }
             };
-            let cues = subtitle::parse_subtitles(&content, &ext);
+            let mut cues = subtitle::parse_subtitles(&content, &ext);
+            if !translation.glossary.trim().is_empty() {
+                for cue in &mut cues {
+                    cue.text = translate::apply_glossary_to_text(
+                        &cue.text,
+                        &translation.glossary,
+                    );
+                }
+            }
             if cues.is_empty() {
                 failed += 1;
                 emit(serde_json::json!({
@@ -755,9 +1011,14 @@ fn start_subtitle_translation(
             );
             match translated {
                 Ok(lines) => {
-                    let final_cues =
-                        translate::merge_cues(&cues, &lines, &translation.output_mode);
-                    let parent = input.parent().unwrap_or_else(|| Path::new("."));
+                    let final_cues = translate::merge_cues(
+                        &cues,
+                        &lines,
+                        &translation.output_mode,
+                        &translation.bilingual_order,
+                    );
+                    let parent = recognition.output_dir_for(&input);
+                    let _ = std::fs::create_dir_all(&parent);
                     let stem = input.file_stem().unwrap_or_default().to_string_lossy();
                     let output = parent.join(format!(
                         "{stem}.{}.{ext}",
@@ -811,14 +1072,134 @@ fn start_subtitle_translation(
     Ok(())
 }
 
+/// Burn a generated subtitle into the video picture.
+/// Output: 视频名.subtitled.mp4 (beside the video, or in the custom
+/// output folder when configured). Events carry job_kind "burn_in"
+/// plus the originating feature page so the queue item updates there.
+#[tauri::command]
+fn start_burn_in(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    video: String,
+    subtitle: String,
+    feature: String,
+) -> Result<(), String> {
+    if state.busy.swap(true, Ordering::SeqCst) {
+        return Err("已有任务在运行。".to_string());
+    }
+    let Some(ffmpeg) = ffmpeg_path(&app) else {
+        state.busy.store(false, Ordering::SeqCst);
+        return Err("安装包里缺少 ffmpeg，请重新安装应用。".to_string());
+    };
+    let recognition = app_data_dir(&app)
+        .map(|dir| config::load_config(&dir).recognition)
+        .unwrap_or_default();
+    state.cancel.store(false, Ordering::SeqCst);
+    let cancel = state.cancel.clone();
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let state = app_handle.state::<AppState>();
+        let emit = |payload: serde_json::Value| {
+            let _ = app_handle.emit("transcription-event", payload);
+        };
+        let video_path = PathBuf::from(&video);
+        let stem = video_path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let parent = recognition.output_dir_for(&video_path);
+        let _ = std::fs::create_dir_all(&parent);
+        let output = unique_output(&parent.join(format!("{stem}.subtitled.mp4")));
+        let app_for_progress = app_handle.clone();
+        let video_for_progress = video.clone();
+        let feature_for_progress = feature.clone();
+        let result = pipeline::burn_in_subtitles(
+            &ffmpeg,
+            &video_path,
+            Path::new(&subtitle),
+            &output,
+            &cancel,
+            move |percent, message| {
+                let _ = app_for_progress.emit(
+                    "transcription-event",
+                    serde_json::json!({
+                        "type": "progress",
+                        "job_kind": "burn_in",
+                        "feature": feature_for_progress,
+                        "file": video_for_progress,
+                        "percent": percent,
+                        "message": message,
+                    }),
+                );
+            },
+        );
+        match result {
+            Ok(written) => {
+                emit(serde_json::json!({
+                    "type": "file_done",
+                    "job_kind": "burn_in",
+                    "feature": feature,
+                    "file": video,
+                    "output": written.to_string_lossy(),
+                    "cues": 0,
+                    "detected_language": "",
+                    "translated": false,
+                    "target_language": "",
+                    "output_mode": "",
+                    "burned": true,
+                }));
+                emit(serde_json::json!({
+                    "type": "done", "job_kind": "burn_in", "feature": feature,
+                    "succeeded": 1, "failed": 0,
+                }));
+            }
+            Err(message) if message == "已取消" => {
+                emit(serde_json::json!({
+                    "type": "cancelled", "job_kind": "burn_in",
+                    "feature": feature,
+                }));
+                emit(serde_json::json!({
+                    "type": "done", "job_kind": "burn_in", "feature": feature,
+                    "succeeded": 0, "failed": 0,
+                }));
+            }
+            Err(message) => {
+                emit(serde_json::json!({
+                    "type": "file_error", "job_kind": "burn_in",
+                    "feature": feature, "file": video, "message": message,
+                }));
+                emit(serde_json::json!({
+                    "type": "done", "job_kind": "burn_in", "feature": feature,
+                    "succeeded": 0, "failed": 1,
+                }));
+            }
+        }
+        state.busy.store(false, Ordering::SeqCst);
+    });
+    Ok(())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
+        .setup(|app| {
+            // Keep the model resident from startup until exit.
+            warm_up_model(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_setup_state,
             pick_model_folder,
             get_translation_settings,
             save_translation_settings,
+            get_recognition_settings,
+            save_recognition_settings,
+            pick_folder,
+            expand_paths,
+            probe_audio_tracks,
+            read_subtitle_file,
+            save_subtitle_file,
             test_translation,
             pick_media_files,
             pick_subtitle_files,
@@ -827,6 +1208,7 @@ pub fn run() {
             cancel_transcription,
             start_transcription,
             start_subtitle_translation,
+            start_burn_in,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

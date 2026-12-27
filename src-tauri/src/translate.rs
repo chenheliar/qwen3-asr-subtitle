@@ -38,6 +38,16 @@ pub struct TranslationSettings {
     /// "translated" | "bilingual"
     pub output_mode: String,
     pub prompt: String,
+    /// Terminology table, one entry per line: `原文=译文`.
+    #[serde(default)]
+    pub glossary: String,
+    /// "original_first" | "translation_first" (bilingual line order).
+    #[serde(default = "default_bilingual_order")]
+    pub bilingual_order: String,
+}
+
+fn default_bilingual_order() -> String {
+    "original_first".to_string()
 }
 
 impl Default for TranslationSettings {
@@ -51,6 +61,8 @@ impl Default for TranslationSettings {
             target_code: "zh".to_string(),
             output_mode: "bilingual".to_string(),
             prompt: DEFAULT_PROMPT.to_string(),
+            glossary: String::new(),
+            bilingual_order: default_bilingual_order(),
         }
     }
 }
@@ -99,6 +111,71 @@ pub fn render_prompt(template: &str, target_language: &str) -> String {
     } else {
         rendered
     }
+}
+
+/// Parse the terminology table: one `原文=译文` entry per line.
+/// Blank lines and lines without `=` are ignored.
+pub fn parse_glossary(glossary: &str) -> Vec<(String, String)> {
+    glossary
+        .lines()
+        .filter_map(|line| {
+            let (source, target) = line.split_once('=')?;
+            let (source, target) = (source.trim(), target.trim());
+            if source.is_empty() || target.is_empty() {
+                None
+            } else {
+                Some((source.to_string(), target.to_string()))
+            }
+        })
+        .collect()
+}
+
+/// Append terminology requirements to the rendered prompt.
+pub fn prompt_with_glossary(template: &str, target_language: &str, glossary: &str) -> String {
+    let mut prompt = render_prompt(template, target_language);
+    let entries = parse_glossary(glossary);
+    if !entries.is_empty() {
+        prompt.push_str("\n术语对照（必须严格按此翻译，不要自由发挥）：");
+        for (source, target) in entries {
+            prompt.push_str(&format!("\n- {source} = {target}"));
+        }
+    }
+    prompt
+}
+
+/// Unify recognised text to the glossary's canonical source spelling:
+/// case-insensitive occurrences of each 原文 term are rewritten to the
+/// exact spelling on the left of `=` (e.g. `chatgpt` -> `ChatGPT`).
+pub fn apply_glossary_to_text(text: &str, glossary: &str) -> String {
+    let mut out = text.to_string();
+    for (source, _target) in parse_glossary(glossary) {
+        out = replace_case_insensitive(&out, &source, &source);
+    }
+    out
+}
+
+fn replace_case_insensitive(text: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return text.to_string();
+    }
+    let lower_text = text.to_lowercase();
+    let lower_needle = needle.to_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut rest_lower = lower_text.as_str();
+    while let Some(idx) = rest_lower.find(&lower_needle) {
+        // Byte indices in the lowercased string match the original for
+        // the scripts we deal with; guard against boundary panics.
+        if !rest.is_char_boundary(idx) || !rest.is_char_boundary(idx + needle.len()) {
+            break;
+        }
+        out.push_str(&rest[..idx]);
+        out.push_str(replacement);
+        rest = &rest[idx + needle.len()..];
+        rest_lower = &rest_lower[idx + lower_needle.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn http_client() -> Result<reqwest::blocking::Client, String> {
@@ -304,7 +381,7 @@ pub fn translate_cues<F: FnMut(usize, usize)>(
     cancel: &AtomicBool,
     mut on_progress: F,
 ) -> Result<Vec<String>, String> {
-    let system_prompt = render_prompt(&settings.prompt, &settings.target_language);
+    let system_prompt = prompt_with_glossary(&settings.prompt, &settings.target_language, &settings.glossary);
     let batches = plan_batches(cues);
     let mut translated: Vec<String> = Vec::with_capacity(cues.len());
     for (start, end) in &batches {
@@ -329,14 +406,24 @@ pub fn translate_cues<F: FnMut(usize, usize)>(
 }
 
 /// Build the final cue list for the chosen output mode.
-pub fn merge_cues(cues: &[Cue], translated: &[String], output_mode: &str) -> Vec<Cue> {
+/// `bilingual_order` is "original_first" or "translation_first".
+pub fn merge_cues(
+    cues: &[Cue],
+    translated: &[String],
+    output_mode: &str,
+    bilingual_order: &str,
+) -> Vec<Cue> {
     cues.iter()
         .zip(translated.iter())
         .map(|(cue, translation)| Cue {
             start: cue.start,
             end: cue.end,
             text: if output_mode == "bilingual" {
-                format!("{}\n{}", cue.text, translation)
+                if bilingual_order == "translation_first" {
+                    format!("{}\n{}", translation, cue.text)
+                } else {
+                    format!("{}\n{}", cue.text, translation)
+                }
             } else {
                 translation.clone()
             },
@@ -349,7 +436,7 @@ pub fn test_translation(
     settings: &TranslationSettings,
     api_key: &str,
 ) -> Result<String, String> {
-    let system_prompt = render_prompt(&settings.prompt, &settings.target_language);
+    let system_prompt = prompt_with_glossary(&settings.prompt, &settings.target_language, &settings.glossary);
     let lines = vec!["你好，这是一条测试字幕。".to_string()];
     let out = translate_batch(settings, api_key, &system_prompt, &lines, 0)?;
     Ok(out.into_iter().next().unwrap_or_default())
@@ -404,9 +491,11 @@ mod tests {
     #[test]
     fn bilingual_merge_keeps_both_lines() {
         let cues = vec![cue("Hello")];
-        let merged = merge_cues(&cues, &["你好".to_string()], "bilingual");
+        let merged = merge_cues(&cues, &["你好".to_string()], "bilingual", "original_first");
         assert_eq!(merged[0].text, "Hello\n你好");
-        let merged = merge_cues(&cues, &["你好".to_string()], "translated");
+        let merged = merge_cues(&cues, &["你好".to_string()], "bilingual", "translation_first");
+        assert_eq!(merged[0].text, "你好\nHello");
+        let merged = merge_cues(&cues, &["你好".to_string()], "translated", "translation_first");
         assert_eq!(merged[0].text, "你好");
     }
 
@@ -466,6 +555,26 @@ mod tests {
             translate_cues(&settings, "test-key", &cues, &cancel, |_, _| {}).unwrap();
         assert_eq!(translated, vec!["Hello", "World"]);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn glossary_parse_and_apply() {
+        let glossary = "ChatGPT=ChatGPT\nQwen=通义千问\n\nbad line\n =x\n";
+        assert_eq!(
+            parse_glossary(glossary),
+            vec![
+                ("ChatGPT".to_string(), "ChatGPT".to_string()),
+                ("Qwen".to_string(), "通义千问".to_string()),
+            ]
+        );
+        assert_eq!(
+            apply_glossary_to_text("我用chatgpt和QWEN聊天", glossary),
+            "我用ChatGPT和Qwen聊天"
+        );
+        let prompt = prompt_with_glossary(DEFAULT_PROMPT, "中文", glossary);
+        assert!(prompt.contains("术语对照"));
+        assert!(prompt.contains("- Qwen = 通义千问"));
+        assert!(!prompt_with_glossary(DEFAULT_PROMPT, "中文", "").contains("术语对照"));
     }
 
     #[test]

@@ -158,3 +158,43 @@ textarea.grow { resize: vertical; line-height: 1.6; }
   padding: 12px; max-height: 180px; overflow-y: auto;
   white-space: pre-wrap; word-break: break-all;
 }
+
+/* ------------------------------------------------------ queue items ---- */
+.queue li { align-items: center; }
+.q-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.q-sub { color: #8b93a3; font-size: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.q-actions { display: flex; gap: 6px; align-items: center; flex: 0 0 auto; }
+.q-btn {
+  padding: 5px 12px; border: 1px solid #2c3444; border-radius: 8px;
+  background: #1e242f; color: #e8eaed; font-size: 12px; cursor: pointer;
+}
+.q-btn:hover { border-color: #3b82f6; }
+.q-btn.primary { background: #3b82f6; border-color: #3b82f6; color: #fff; }
+.q-track-select { padding: 4px 6px; font-size: 12px; }
+.queue li.waiting { border-color: #975a16; }
+.queue li.waiting .q-state { color: #f6ad55; }
+
+/* ---------------------------------------------------------- editor ---- */
+.editor {
+  width: 460px; flex: 0 0 460px; background: #12161e;
+  border-left: 1px solid #262c38; padding: 20px;
+  display: flex; flex-direction: column; height: 100vh;
+}
+.editor-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.editor-head h2 { margin: 0; font-size: 18px; }
+.editor-path { color: #8b93a3; font-size: 12px; margin: 4px 0 0; word-break: break-all; }
+.editor-head button, .editor-actions button {
+  padding: 8px 16px; border: 1px solid #2c3444; border-radius: 9px;
+  background: #1e242f; color: #e8eaed; font-size: 13px; cursor: pointer;
+}
+.editor-actions button.primary { background: #3b82f6; border-color: #3b82f6; color: #fff; font-weight: 600; }
+.editor-list { flex: 1; overflow-y: auto; margin-top: 14px; padding-right: 4px; }
+.cue-row {
+  background: #161a21; border: 1px solid #262c38; border-radius: 10px;
+  padding: 10px 12px; margin-bottom: 8px;
+}
+.cue-times { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+.cue-index { color: #8b93a3; font-size: 12px; min-width: 28px; }
+.cue-time { width: 118px; padding: 5px 8px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.cue-text { width: 100%; resize: vertical; line-height: 1.6; font-size: 14px; }
+.editor-actions { margin-top: 14px; padding-top: 0; align-items: center; }

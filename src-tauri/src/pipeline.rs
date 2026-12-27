@@ -71,12 +71,19 @@ pub fn find_ffmpeg(exe_dir: Option<&Path>, resource_dir: Option<&Path>) -> Optio
     None
 }
 
-pub fn extract_audio(ffmpeg: &Path, media: &Path, wav_out: &Path) -> Result<(), String> {
+pub fn extract_audio(
+    ffmpeg: &Path,
+    media: &Path,
+    wav_out: &Path,
+    audio_track: usize,
+) -> Result<(), String> {
     let output = quiet_command(ffmpeg)
         .args(["-y", "-v", "error", "-i"])
         .arg(media)
         .args([
-            "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+            "-map",
+            &format!("0:a:{audio_track}"),
+            "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
         ])
         .arg(wav_out)
         .output()
@@ -107,11 +114,18 @@ pub fn read_wav_samples(wav_path: &Path) -> Result<Vec<f32>, String> {
 }
 
 /// Run ffmpeg silencedetect and return silence intervals.
-pub fn detect_silences(ffmpeg: &Path, wav_path: &Path) -> Vec<(f64, f64)> {
+/// `noise_db` / `min_silence` come from the sensitivity setting.
+pub fn detect_silences(
+    ffmpeg: &Path,
+    wav_path: &Path,
+    noise_db: f64,
+    min_silence: f64,
+) -> Vec<(f64, f64)> {
+    let filter = format!("silencedetect=noise={noise_db}dB:d={min_silence}");
     let output = quiet_command(ffmpeg)
         .arg("-i")
         .arg(wav_path)
-        .args(["-af", "silencedetect=noise=-35dB:d=0.35", "-f", "null", "-"])
+        .args(["-af", &filter, "-f", "null", "-"])
         .output();
     let Ok(output) = output else {
         return Vec::new();
@@ -229,6 +243,27 @@ fn quietest_point(samples: &[f32], from: f64, to: f64) -> f64 {
     best
 }
 
+/// Per-job transcription options.
+#[derive(Debug, Clone)]
+pub struct TranscribeParams {
+    pub language: Option<String>,
+    /// Which audio stream to use (0 = first), for multi-track files.
+    pub audio_track: usize,
+    pub silence_noise_db: f64,
+    pub silence_min_secs: f64,
+}
+
+impl Default for TranscribeParams {
+    fn default() -> Self {
+        Self {
+            language: None,
+            audio_track: 0,
+            silence_noise_db: -35.0,
+            silence_min_secs: 0.35,
+        }
+    }
+}
+
 pub struct TranscribeOutcome {
     pub cues: Vec<Cue>,
     pub detected_language: String,
@@ -243,7 +278,7 @@ pub fn transcribe_file<F, T>(
     ffmpeg: &Path,
     transcribe_segment: &mut T,
     media: &Path,
-    language: Option<&str>,
+    params: &TranscribeParams,
     cancel: &AtomicBool,
     mut on_progress: F,
 ) -> Result<TranscribeOutcome, String>
@@ -262,7 +297,7 @@ where
         transcribe_segment,
         media,
         &wav_path,
-        language,
+        params,
         cancel,
         &mut on_progress,
     );
@@ -275,7 +310,7 @@ fn transcribe_inner<F, T>(
     transcribe_segment: &mut T,
     media: &Path,
     wav_path: &Path,
-    language: Option<&str>,
+    params: &TranscribeParams,
     cancel: &AtomicBool,
     on_progress: &mut F,
 ) -> Result<TranscribeOutcome, String>
@@ -284,13 +319,13 @@ where
     T: FnMut(&[f32], Option<&str>) -> Result<(String, String), String>,
 {
     on_progress(3, "提取音轨 …".to_string());
-    extract_audio(ffmpeg, media, wav_path)?;
+    extract_audio(ffmpeg, media, wav_path, params.audio_track)?;
     let samples = read_wav_samples(wav_path)?;
     let duration = samples.len() as f64 / SAMPLE_RATE as f64;
     if duration < 0.5 {
         return Err("音轨太短或为空，无法生成字幕。".to_string());
     }
-    let silences = detect_silences(ffmpeg, wav_path);
+    let silences = detect_silences(ffmpeg, wav_path, params.silence_noise_db, params.silence_min_secs);
     let segments = plan_segments(duration, &silences, &samples);
     if segments.is_empty() {
         return Err("没有检测到语音内容。".to_string());
@@ -320,7 +355,8 @@ where
         if slice.is_empty() {
             continue;
         }
-        let (text, segment_language) = transcribe_segment(slice, language)?;
+        let (text, segment_language) =
+            transcribe_segment(slice, params.language.as_deref())?;
         if detected_language.is_empty() {
             detected_language = segment_language;
         }
@@ -329,6 +365,269 @@ where
     on_progress(98, "整理字幕 …".to_string());
     cues.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
     Ok(TranscribeOutcome { cues, detected_language })
+}
+
+/// One audio stream of a media file.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct AudioTrack {
+    /// Index among audio streams (for `-map 0:a:N`).
+    pub index: usize,
+    pub codec: String,
+    pub language: Option<String>,
+    pub label: String,
+}
+
+/// Probe audio streams via `ffmpeg -i` stderr.
+pub fn probe_audio_tracks(ffmpeg: &Path, media: &Path) -> Vec<AudioTrack> {
+    let output = quiet_command(ffmpeg).arg("-i").arg(media).output();
+    match output {
+        Ok(output) => parse_audio_tracks(&String::from_utf8_lossy(&output.stderr)),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Parse lines like:
+/// `Stream #0:1(jpn): Audio: aac (LC), 48000 Hz, stereo`
+/// `Stream #0:2: Audio: ac3, 48000 Hz, 5.1(side)`
+pub fn parse_audio_tracks(stderr: &str) -> Vec<AudioTrack> {
+    let mut tracks = Vec::new();
+    for line in stderr.lines() {
+        let line = line.trim();
+        if !line.starts_with("Stream #") || !line.contains(": Audio:") {
+            continue;
+        }
+        let language = line
+            .split_once('(')
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(lang, _)| lang.trim().to_string())
+            .filter(|lang| {
+                lang.len() >= 2
+                    && lang.len() <= 8
+                    && lang.chars().all(|c| c.is_ascii_alphabetic() || c == '-')
+            });
+        let codec = line
+            .split_once(": Audio:")
+            .map(|(_, rest)| {
+                rest.trim()
+                    .split([' ', ','])
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .unwrap_or_default();
+        let index = tracks.len();
+        let label = match &language {
+            Some(lang) => format!("音轨 {} · {} · {}", index + 1, lang, codec),
+            None => format!("音轨 {} · {}", index + 1, codec),
+        };
+        tracks.push(AudioTrack { index, codec, language, label });
+    }
+    tracks
+}
+
+/// Video height + duration (seconds) from `ffmpeg -i` stderr.
+pub fn parse_media_info(stderr: &str) -> (Option<u32>, Option<f64>) {
+    let mut height = None;
+    let mut duration = None;
+    for line in stderr.lines() {
+        let line = line.trim();
+        if line.starts_with("Duration:") {
+            if let Some(value) = line
+                .strip_prefix("Duration:")
+                .and_then(|rest| rest.split(',').next())
+            {
+                let parts: Vec<&str> = value.trim().split(':').collect();
+                if parts.len() == 3 {
+                    let h: f64 = parts[0].parse().unwrap_or(0.0);
+                    let m: f64 = parts[1].parse().unwrap_or(0.0);
+                    let sec: f64 = parts[2].parse().unwrap_or(0.0);
+                    duration = Some(h * 3600.0 + m * 60.0 + sec);
+                }
+            }
+        }
+        if line.starts_with("Stream #") && line.contains(": Video:") {
+            // e.g. "..., yuv420p, 1920x1080, 25 fps, ..."
+            for token in line.split([',', ' ']) {
+                if let Some((w, h)) = token.split_once('x') {
+                    if let (Ok(_w), Ok(h)) =
+                        (w.parse::<u32>(), h.parse::<u32>())
+                    {
+                        if h >= 144 {
+                            height = Some(h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (height, duration)
+}
+
+pub fn probe_media_info(ffmpeg: &Path, media: &Path) -> (Option<u32>, Option<f64>, bool) {
+    let output = quiet_command(ffmpeg).arg("-i").arg(media).output();
+    match output {
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let (height, duration) = parse_media_info(&stderr);
+            let has_audio = !parse_audio_tracks(&stderr).is_empty();
+            (height, duration, has_audio)
+        }
+        Err(_) => (None, None, false),
+    }
+}
+
+/// Burn subtitles into the video picture with the ffmpeg `subtitles`
+/// filter. The subtitle file is copied to a temp dir and referenced by
+/// a plain relative name, which sidesteps Windows path escaping
+/// (drive-letter colon / backslashes) in the filter graph.
+/// `on_progress(percent, message)`; cancel kills ffmpeg.
+pub fn burn_in_subtitles<F: FnMut(u32, String)>(
+    ffmpeg: &Path,
+    video: &Path,
+    subtitle: &Path,
+    output: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<PathBuf, String> {
+    use std::io::{BufRead, BufReader};
+    let ext = subtitle
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "srt" | "vtt" | "ass") {
+        return Err("只有 SRT / VTT / ASS 字幕可以烧录到视频。".to_string());
+    }
+    let (height, duration, has_audio) = probe_media_info(ffmpeg, video);
+    let height = height.unwrap_or(720);
+    // libass renders SRT at PlayResY 288; scale the font with height.
+    let font_size = ((height as f64 * 16.0 / 720.0).round() as i64).clamp(14, 26);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "qwen3-asr-burn-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    let tmp_sub = tmp_dir.join(format!("sub.{ext}"));
+    let result = (|| -> Result<PathBuf, String> {
+        std::fs::copy(subtitle, &tmp_sub)
+            .map_err(|e| format!("读取字幕文件失败：{e}"))?;
+        let filter = format!(
+            "subtitles=filename='sub.{ext}':force_style='FontSize={font_size}'"
+        );
+        let mut cmd = quiet_command(ffmpeg);
+        cmd.current_dir(&tmp_dir)
+            .args(["-y", "-v", "error", "-progress", "pipe:1", "-i"])
+            .arg(video)
+            .args(["-map", "0:v:0", "-vf", &filter,
+                   "-c:v", "libx264", "-crf", "18", "-preset", "medium"]);
+        if has_audio {
+            cmd.args(["-map", "0:a:0?", "-c:a", "aac", "-b:a", "192k"]);
+        }
+        cmd.args(["-movflags", "+faststart"]).arg(output);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("无法运行 ffmpeg：{e}"))?;
+        let stdout = child.stdout.take().unwrap();
+        let mut stderr_pipe = child.stderr.take().unwrap();
+        let stderr_thread = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut text = String::new();
+            let _ = stderr_pipe.read_to_string(&mut text);
+            text
+        });
+        let reader = BufReader::new(stdout);
+        let mut last_percent = 0u32;
+        for line in reader.lines() {
+            if cancel.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("已取消".to_string());
+            }
+            let Ok(line) = line else { break };
+            if let Some(value) = line.strip_prefix("out_time_ms=") {
+                if let (Ok(micros), Some(total)) =
+                    (value.trim().parse::<f64>(), duration)
+                {
+                    if total > 0.0 {
+                        let percent =
+                            ((micros / 1_000_000.0 / total) * 100.0) as u32;
+                        let percent = percent.min(99);
+                        if percent != last_percent {
+                            last_percent = percent;
+                            on_progress(percent, format!("烧录字幕中 {percent}%"));
+                        }
+                    }
+                }
+            }
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let stderr_text = stderr_thread.join().unwrap_or_default();
+        if cancel.load(Ordering::SeqCst) {
+            return Err("已取消".to_string());
+        }
+        if !status.success() || !output.is_file() {
+            let hint = stderr_text.lines().last().unwrap_or("未知错误");
+            return Err(format!("烧录失败：{hint}"));
+        }
+        on_progress(100, "烧录完成".to_string());
+        Ok(output.to_path_buf())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    result
+}
+
+/// Recursively collect files under the given paths (files pass
+/// through), keeping only the wanted extensions, sorted by file name.
+pub fn expand_paths(paths: &[String], extensions: &[&str]) -> Vec<String> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    fn walk(dir: &Path, extensions: &[&str], out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, extensions, out);
+            } else if path
+                .extension()
+                .map(|e| {
+                    extensions
+                        .iter()
+                        .any(|w| e.to_string_lossy().eq_ignore_ascii_case(w))
+                })
+                .unwrap_or(false)
+            {
+                out.push(path);
+            }
+        }
+    }
+    for path in paths {
+        let path = PathBuf::from(path);
+        if path.is_dir() {
+            walk(&path, extensions, &mut out);
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+    out.sort_by(|a, b| {
+        a.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+            .cmp(
+                &b.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase(),
+            )
+            .then_with(|| a.cmp(b))
+    });
+    out.dedup();
+    out.iter().map(|p| p.to_string_lossy().into_owned()).collect()
 }
 
 #[cfg(test)]
@@ -369,6 +668,98 @@ mod tests {
     }
 
     #[test]
+    fn parse_audio_tracks_output() {
+        let stderr = "Input #0, matroska, from 'movie.mkv':\n  Duration: 01:32:10.50, start: 0.000000\n    Stream #0:0: Video: hevc, yuv420p, 1920x1080, 23.98 fps\n    Stream #0:1(jpn): Audio: aac (LC), 48000 Hz, stereo\n    Stream #0:2(chi): Audio: ac3, 48000 Hz, 5.1(side)\n    Stream #0:3: Subtitle: ass\n";
+        let tracks = parse_audio_tracks(stderr);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].index, 0);
+        assert_eq!(tracks[0].language.as_deref(), Some("jpn"));
+        assert_eq!(tracks[0].codec, "aac");
+        assert_eq!(tracks[1].language.as_deref(), Some("chi"));
+        assert!(tracks[1].label.contains("音轨 2"));
+        let (height, duration) = parse_media_info(stderr);
+        assert_eq!(height, Some(1080));
+        assert!((duration.unwrap() - 5530.5).abs() < 0.1);
+    }
+
+    #[test]
+    fn expand_paths_collects_recursively_sorted() {
+        let dir = std::env::temp_dir().join(format!(
+            "qwen3-asr-expand-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in ["b.mp4", "a.mkv", "note.txt", "sub/c.mp4"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let single = dir.join("note.txt").to_string_lossy().into_owned();
+        let got = expand_paths(
+            &[dir.to_string_lossy().into_owned(), single],
+            &["mp4", "mkv"],
+        );
+        let names: Vec<String> = got
+            .iter()
+            .map(|p| {
+                Path::new(p)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, vec!["a.mkv", "b.mp4", "c.mp4", "note.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn burn_in_end_to_end() {
+        let ffmpeg = Path::new("/usr/bin/ffmpeg");
+        if !ffmpeg.is_file() {
+            eprintln!("ffmpeg not available, skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "qwen3-asr-burn-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("clip.mp4");
+        let status = Command::new(ffmpeg)
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=10",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                "-map", "0:v", "-map", "1:a", "-shortest",
+            ])
+            .arg(&video)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let subtitle = dir.join("clip.srt");
+        std::fs::write(
+            &subtitle,
+            "1\n00:00:00,500 --> 00:00:02,500\n烧录测试字幕\n",
+        )
+        .unwrap();
+        let output = dir.join("clip.subtitled.mp4");
+        let cancel = AtomicBool::new(false);
+        let mut percents = Vec::new();
+        let written = burn_in_subtitles(
+            ffmpeg, &video, &subtitle, &output, &cancel,
+            |percent, _| percents.push(percent),
+        )
+        .unwrap();
+        assert!(written.is_file());
+        assert!(std::fs::metadata(&written).unwrap().len() > 10_000);
+        let (_h, duration, has_audio) = probe_media_info(ffmpeg, &written);
+        assert!(duration.unwrap() > 2.5);
+        assert!(has_audio);
+        assert_eq!(percents.last(), Some(&100));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn ffmpeg_pipeline_end_to_end() {
         let ffmpeg = Path::new("/usr/bin/ffmpeg");
         if !ffmpeg.is_file() {
@@ -401,11 +792,15 @@ mod tests {
             calls += 1;
             Ok((format!("第{calls}段台词"), "Chinese".to_string()))
         };
+        let params = TranscribeParams {
+            language: Some("Chinese".to_string()),
+            ..Default::default()
+        };
         let outcome = transcribe_file(
             ffmpeg,
             &mut fake,
             &media,
-            Some("Chinese"),
+            &params,
             &cancel,
             |_, _| {},
         )
