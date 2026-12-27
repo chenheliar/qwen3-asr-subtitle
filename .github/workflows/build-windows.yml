@@ -32,7 +32,10 @@ jobs:
         with:
           cuda: "12.8.0"
           method: network
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
+          # candle/cudarc links nvrtc.lib and curand.lib as well as
+          # cudart/cublas; without the nvrtc/curand sub-packages the
+          # final link fails with LNK1181: cannot open 'nvrtc.lib'.
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvrtc", "nvrtc_dev", "curand", "curand_dev"]'
 
       - name: Fetch bundled ffmpeg
         shell: pwsh
@@ -59,6 +62,24 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+
+      - name: Stage CUDA runtime DLLs beside the exe
+        # The app links cudart/cublas/nvrtc/curand dynamically, so the
+        # installer must ship those DLLs next to the exe (tauri.conf.json
+        # maps binaries/cuda/ onto the install root); end users only
+        # have the NVIDIA driver, not the CUDA toolkit.
+        shell: pwsh
+        run: |
+          $dest = "src-tauri/binaries/cuda"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $patterns = @("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll",
+                        "nvrtc64_*.dll", "nvrtc-builtins64_*.dll", "curand64_*.dll")
+          foreach ($pattern in $patterns) {
+            $found = Get-ChildItem -Path (Join-Path $env:CUDA_PATH "bin") -Filter $pattern
+            if (-not $found) { throw "No $pattern in $env:CUDA_PATH\bin" }
+            $found | Copy-Item -Destination $dest -Force
+          }
+          Get-ChildItem $dest | ForEach-Object { Write-Host "  $($_.Name)" }
 
       - name: Build NSIS installer (CUDA)
         env:
