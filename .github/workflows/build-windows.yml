@@ -11,7 +11,10 @@ permissions:
 
 jobs:
   build-windows:
-    runs-on: windows-latest
+    # Pin to windows-2022 (Visual Studio 2022): windows-latest moved to
+    # VS 2026 in June 2026, and CUDA 12.8's nvcc rejects VS versions
+    # newer than 2022 (fatal error C1189 in crt/host_config.h).
+    runs-on: windows-2022
     steps:
       - name: Checkout
         uses: actions/checkout@v4
