@@ -50,6 +50,13 @@ jobs:
         working-directory: src-tauri
         run: cargo test --lib
 
+      - name: Set up MSVC environment (cl.exe for nvcc)
+        # nvcc shells out to MSVC cl.exe for host code; it is installed on
+        # the runner but not on PATH until vcvarsall runs.
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
       - name: Build NSIS installer (CUDA)
         env:
           # GitHub runners have no GPU/nvidia-smi; bindgen_cuda needs the
