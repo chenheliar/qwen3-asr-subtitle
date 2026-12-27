@@ -42,7 +42,8 @@
       "binaries/ffmpeg"
     ],
     "resources": {
-      "binaries/llama/": "llama/"
+      "binaries/llama/": "llama/",
+      "binaries/cuda/": ""
     }
   },
   "identifier": "com.heliar.qwen3-asr-subtitle",

@@ -1,0 +1,3 @@
+# CUDA runtime DLLs are copied here by CI before bundling (see
+# .github/workflows/build-windows.yml) and installed beside the exe.
+# This placeholder keeps the directory present for local builds.
