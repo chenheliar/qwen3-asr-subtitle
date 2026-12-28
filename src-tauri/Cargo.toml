@@ -7,7 +7,10 @@ edition = "2021"
 
 [lib]
 name = "qwen3_asr_subtitle_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop-only app: the bin links the rlib. The mobile crate types
+# (staticlib/cdylib) are unused and cdylib exceeds the PE export limit
+# under MinGW ld ("export ordinal too large").
+crate-type = ["rlib"]
 
 [features]
 default = []
@@ -25,8 +28,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rfd = "0.15"
 hound = "3.5"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json", "multipart"] }
-keyring = "3"
+# system-proxy: honour the OS/env proxy for remote translation APIs.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json", "multipart", "system-proxy"] }
+# windows-native enables the real Windows Credential Manager backend;
+# without it keyring falls back to an in-memory mock store.
+keyring = { version = "3", features = ["windows-native"] }
 # Pure-Rust Qwen3-ASR inference on candle: no Python, no PyTorch.
 qwen3-asr = { version = "0.2", default-features = false }
 

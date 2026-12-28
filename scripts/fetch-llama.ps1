@@ -1,47 +1,81 @@
-# Download the llama.cpp Windows Vulkan build (runs GGUF models on any
-# Vulkan GPU, ~39 MB) and place the server binary + DLLs where Tauri
-# bundles them into the installer as resources.
+# Download the pinned llama.cpp Windows CUDA 13.5 x64 build plus its CUDA
+# runtime DLLs and place everything where Tauri bundles it as resources.
+# CUDA only: no Vulkan/CPU build is downloaded or kept.
 # Run from the repository root:
 #   powershell -ExecutionPolicy Bypass -File scripts/fetch-llama.ps1
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
 $dest = Join-Path $root "src-tauri\binaries\llama"
-if ((Test-Path (Join-Path $dest "llama-server.exe")) -or
-    (Test-Path (Join-Path $dest "llama.exe"))) {
-    Write-Host "llama.cpp already present in $dest"
+$required = @(
+    "llama-server.exe",
+    "cudart64_13.dll",
+    "cublas64_13.dll",
+    "cublasLt64_13.dll",
+    "msvcp140.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll"
+)
+$missing = @($required | Where-Object { -not (Test-Path (Join-Path $dest $_)) })
+if ($missing.Count -eq 0) {
+    Write-Host "llama.cpp CUDA build already present in $dest"
     exit 0
 }
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 
-# Resolve the newest llama.cpp nightly build with a Windows Vulkan x64
-# asset. (Versioned releases carry no binary assets; the bNNNNN
-# prereleases do, and not every one has finished uploading.)
-$headers = @{ "User-Agent" = "qwen3-asr-subtitle-build" }
-$releases = Invoke-RestMethod -Headers $headers `
-    -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
-$release = $null
-$asset = $null
-foreach ($candidate in $releases) {
-    $found = $candidate.assets |
-        Where-Object { $_.name -like "llama-*-bin-win-vulkan-x64.zip" } |
-        Select-Object -First 1
-    if ($found) { $release = $candidate; $asset = $found; break }
+function Get-PinnedFile([string]$Url, [string]$OutFile, [string]$Sha256) {
+    if (-not (Test-Path $OutFile) -or ((Get-FileHash -Algorithm SHA256 -Path $OutFile).Hash.ToLower() -ne $Sha256)) {
+        Write-Host "Downloading $Url ..."
+        Invoke-WebRequest -Uri $Url -OutFile $OutFile
+    }
+    $actual = (Get-FileHash -Algorithm SHA256 -Path $OutFile).Hash.ToLower()
+    if ($actual -ne $Sha256) {
+        throw "checksum mismatch for $Url : expected $Sha256, got $actual"
+    }
 }
-if (-not $asset) { throw "No win-vulkan-x64 asset in recent llama.cpp releases" }
 
-$zip = Join-Path $env:TEMP $asset.name
-$extract = Join-Path $env:TEMP "llama-vulkan-extract"
-Write-Host "Downloading $($asset.name) ..."
-Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip
-if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
-Expand-Archive -Path $zip -DestinationPath $extract
+# Pinned llama.cpp release with a Windows CUDA 13.5 x64 asset; bump the tag,
+# asset names and checksums together.
+$llamaTag = "b13729"
+$baseUrl = "https://github.com/ggml-org/llama.cpp/releases/download/$llamaTag"
+$llamaAsset = "llama-b13729-bin-win-cuda-13.5-x64.zip"
+$llamaSha256 = "bcad9b1d3b06ce9bdd490c50f86adc8472035a480cb2d4d342e025524c2276ca"
+$cudartAsset = "cudart-llama-bin-win-cuda-13.5-x64.zip"
+$cudartSha256 = "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba"
 
-# Keep the server binary and every DLL it needs; drop the other tools.
-$keep = Get-ChildItem -Path $extract -Recurse -File |
-    Where-Object { $_.Extension -eq ".dll" -or $_.Name -in @("llama-server.exe", "llama.exe") }
-foreach ($file in $keep) {
-    Copy-Item $file.FullName (Join-Path $dest $file.Name) -Force
+$tmp = Join-Path $env:TEMP "qwen3-asr-llama-cuda"
+New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+$llamaZip = Join-Path $tmp $llamaAsset
+$cudartZip = Join-Path $tmp $cudartAsset
+Get-PinnedFile "$baseUrl/$llamaAsset" $llamaZip $llamaSha256
+Get-PinnedFile "$baseUrl/$cudartAsset" $cudartZip $cudartSha256
+
+$llamaExtract = Join-Path $tmp "llama"
+$cudartExtract = Join-Path $tmp "cudart"
+foreach ($dir in @($llamaExtract, $cudartExtract)) {
+    if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
 }
-Write-Host "llama.cpp $($release.tag_name) bundled into $dest :"
+Expand-Archive -Path $llamaZip -DestinationPath $llamaExtract
+Expand-Archive -Path $cudartZip -DestinationPath $cudartExtract
+
+# Replace the directory so stale Vulkan/CPU files never remain.
+if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+foreach ($zipDir in @($llamaExtract, $cudartExtract)) {
+    Get-ChildItem -Path $zipDir -Recurse -File | ForEach-Object {
+        Copy-Item $_.FullName (Join-Path $dest $_.Name) -Force
+    }
+}
+
+# VC++ runtime DLLs required by the bundled binaries.
+foreach ($dll in @("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
+    $src = Join-Path $env:SystemRoot "System32\$dll"
+    if (-not (Test-Path $src)) { throw "Missing VC++ runtime DLL: $src" }
+    Copy-Item $src (Join-Path $dest $dll) -Force
+}
+
+foreach ($name in $required) {
+    if (-not (Test-Path (Join-Path $dest $name))) { throw "Missing after extract: $name" }
+}
+Write-Host "llama.cpp CUDA $llamaTag bundled into $dest :"
 Get-ChildItem $dest | ForEach-Object { Write-Host "  $($_.Name)" }

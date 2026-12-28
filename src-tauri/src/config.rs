@@ -14,6 +14,47 @@ pub struct AppConfig {
     pub model_path: Option<String>,
     pub translation: TranslationSettings,
     pub recognition: RecognitionSettings,
+    pub ui: UiSettings,
+}
+
+/// UI preferences persisted across restarts (language, format, per-feature
+/// translation choices and the global concurrency limit).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiSettings {
+    pub language: String,
+    pub format: String,
+    pub overwrite: bool,
+    pub f2_target: Option<String>,
+    pub f2_mode: Option<String>,
+    pub f3_target: Option<String>,
+    pub f3_mode: Option<String>,
+    pub f2_model: Option<String>,
+    pub f3_model: Option<String>,
+    pub burn_preset: Option<String>,
+    pub burn_font_size: Option<u32>,
+    pub burn_color: Option<String>,
+    pub max_concurrency: usize,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            language: "auto".to_string(),
+            format: "srt".to_string(),
+            overwrite: true,
+            f2_target: None,
+            f2_mode: None,
+            f3_target: None,
+            f3_mode: None,
+            f2_model: None,
+            f3_model: None,
+            burn_preset: None,
+            burn_font_size: None,
+            burn_color: None,
+            max_concurrency: 1,
+        }
+    }
 }
 
 /// Recognition/output preferences from the settings page.
@@ -25,6 +66,10 @@ pub struct RecognitionSettings {
     /// "beside" (next to the source file) | "custom" folder.
     pub output_dir_mode: String,
     pub output_dir: Option<String>,
+    /// Optional speaker diarization (labels cues with [说话人 N]).
+    pub diarization: bool,
+    /// 0 = automatic, otherwise the expected number of speakers.
+    pub diarization_speakers: u32,
 }
 
 impl Default for RecognitionSettings {
@@ -33,6 +78,8 @@ impl Default for RecognitionSettings {
             silence_profile: "standard".to_string(),
             output_dir_mode: "beside".to_string(),
             output_dir: None,
+            diarization: false,
+            diarization_speakers: 0,
         }
     }
 }
@@ -418,8 +465,28 @@ mod tests {
         let old: AppConfig =
             serde_json::from_str(r#"{"model_path":"/m"}"#).unwrap();
         assert_eq!(old.recognition.silence_profile, "standard");
+        assert!(!old.recognition.diarization);
+        assert_eq!(old.recognition.diarization_speakers, 0);
         assert_eq!(old.translation.glossary, "");
         assert_eq!(old.translation.bilingual_order, "original_first");
+        assert_eq!(old.translation.concurrency, 4);
+        assert!(old.translation.models.is_empty());
+        assert_eq!(old.ui.language, "auto");
+        assert_eq!(old.ui.format, "srt");
+        assert!(old.ui.overwrite);
+        assert_eq!(old.ui.max_concurrency, 1);
+        assert!(old.ui.f2_model.is_none());
+        assert!(old.ui.f3_model.is_none());
+        assert!(old.ui.burn_preset.is_none());
+        assert!(old.ui.burn_font_size.is_none());
+        assert!(old.ui.burn_color.is_none());
+        let with_models: AppConfig = serde_json::from_str(
+            r#"{"translation":{"model":"a","models":["a","b"]},"ui":{"f2_model":"a","f3_model":"b"}}"#,
+        )
+        .unwrap();
+        assert_eq!(with_models.translation.models, vec!["a", "b"]);
+        assert_eq!(with_models.ui.f2_model.as_deref(), Some("a"));
+        assert_eq!(with_models.ui.f3_model.as_deref(), Some("b"));
     }
 
     #[test]

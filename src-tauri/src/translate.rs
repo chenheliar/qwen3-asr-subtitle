@@ -10,8 +10,43 @@
 
 use crate::subtitle::Cue;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
+
+const OPENCODE_BASE: &str = "https://opencode.ai/inference/go/openai/v1";
+/// OpenCode's edge rejects non-browser user agents (Cloudflare 1010).
+const OPENCODE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Default number of translation batches sent concurrently.
+pub const DEFAULT_TRANSLATION_CONCURRENCY: usize = 4;
+/// Upper bound accepted from user settings.
+pub const MAX_TRANSLATION_CONCURRENCY: usize = 8;
+/// Larger batches cut the number of network round trips; wrong-count replies
+/// still fall back to splitting in half.
+const MAX_BATCH_CUES: usize = 80;
+const MAX_BATCH_CHARS: usize = 12000;
+
+/// A fresh stable session id for one translation job (all batches of a file
+/// share it); OpenCode Go requires the x-opencode-session header.
+pub fn new_session_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "ses_{:016x}{:08x}{:08x}",
+        nanos as u64,
+        (nanos >> 64) as u32,
+        (seq as u32) ^ std::process::id()
+    )
+}
+
+fn is_opencode_url(url: &str) -> bool {
+    url.contains("opencode.ai")
+}
 
 pub const DEFAULT_PROMPT: &str = "\
 你是一名专业的字幕翻译。请把用户给出的字幕逐条翻译成{target_language}。\n\
@@ -44,6 +79,16 @@ pub struct TranslationSettings {
     /// "original_first" | "translation_first" (bilingual line order).
     #[serde(default = "default_bilingual_order")]
     pub bilingual_order: String,
+    /// How many batches are translated concurrently (1..=8).
+    #[serde(default = "default_translation_concurrency")]
+    pub concurrency: usize,
+    /// Models checked in settings, offered by the per-feature model pickers.
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+fn default_translation_concurrency() -> usize {
+    DEFAULT_TRANSLATION_CONCURRENCY
 }
 
 fn default_bilingual_order() -> String {
@@ -63,6 +108,8 @@ impl Default for TranslationSettings {
             prompt: DEFAULT_PROMPT.to_string(),
             glossary: String::new(),
             bilingual_order: default_bilingual_order(),
+            concurrency: default_translation_concurrency(),
+            models: Vec::new(),
         }
     }
 }
@@ -71,6 +118,7 @@ pub fn default_model(provider: &str) -> &'static str {
     match provider {
         "gemini" => "gemini-2.5-flash",
         "deepseek" => "deepseek-chat",
+        "opencode" => "deepseek-v4.1-flash",
         _ => "gpt-4o-mini",
     }
 }
@@ -79,6 +127,7 @@ fn endpoint(settings: &TranslationSettings) -> Result<String, String> {
     match settings.provider.as_str() {
         "openai" => Ok("https://api.openai.com/v1/chat/completions".to_string()),
         "deepseek" => Ok("https://api.deepseek.com/chat/completions".to_string()),
+        "opencode" => Ok(format!("{OPENCODE_BASE}/chat/completions")),
         "gemini" => Ok(format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
             settings.model.trim()
@@ -88,11 +137,21 @@ fn endpoint(settings: &TranslationSettings) -> Result<String, String> {
             if base.is_empty() {
                 return Err("请填写自定义接口地址（Base URL）。".to_string());
             }
-            if !base.starts_with("https://")
-                && !base.starts_with("http://localhost")
-                && !base.starts_with("http://127.0.0.1")
-            {
-                return Err("接口地址必须使用 https（本地服务可用 http://localhost）。".to_string());
+            let Some((scheme, rest)) = base.split_once("://") else {
+                return Err("接口地址格式不正确。".to_string());
+            };
+            let host = rest.split('/').next().unwrap_or("");
+            let host = host.split(':').next().unwrap_or("");
+            let allowed = match scheme.to_ascii_lowercase().as_str() {
+                "https" => !host.is_empty(),
+                "http" => host == "localhost" || host == "127.0.0.1",
+                _ => false,
+            };
+            if !allowed {
+                return Err(
+                    "接口地址必须使用 https（本地服务可用 http://localhost 或 http://127.0.0.1）。"
+                        .to_string(),
+                );
             }
             if base.ends_with("/chat/completions") {
                 Ok(base.to_string())
@@ -102,6 +161,143 @@ fn endpoint(settings: &TranslationSettings) -> Result<String, String> {
         }
         other => Err(format!("不支持的翻译服务：{other}")),
     }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+}
+
+fn models_endpoint(settings: &TranslationSettings) -> Result<String, String> {
+    match settings.provider.as_str() {
+        "openai" => Ok("https://api.openai.com/v1/models".to_string()),
+        "deepseek" => Ok("https://api.deepseek.com/models".to_string()),
+        "gemini" => Ok("https://generativelanguage.googleapis.com/v1beta/models".to_string()),
+        "opencode" => Ok(format!("{OPENCODE_BASE}/models")),
+        "custom" => {
+            let base = settings.base_url.trim().trim_end_matches('/');
+            if base.is_empty() {
+                return Err("请填写自定义接口地址（Base URL）。".to_string());
+            }
+            let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+            Ok(format!("{base}/models"))
+        }
+        other => Err(format!("不支持的翻译服务：{other}")),
+    }
+}
+
+/// List models offered by the configured provider.
+pub fn list_models(
+    settings: &TranslationSettings,
+    api_key: &str,
+) -> Result<Vec<ModelInfo>, String> {
+    let provider = settings.provider.as_str();
+    if matches!(provider, "openai" | "gemini" | "deepseek") && api_key.trim().is_empty() {
+        return Err("请先填写 API Key。".to_string());
+    }
+    let url = models_endpoint(settings)?;
+    let client = http_client(&url)?;
+    let mut req = client.get(&url).header("Accept", "application/json");
+    if provider == "gemini" {
+        if !api_key.trim().is_empty() {
+            req = req.header("x-goog-api-key", api_key.trim());
+        }
+    } else if !api_key.trim().is_empty() {
+        req = req.bearer_auth(api_key.trim());
+    }
+    if provider == "opencode" || is_opencode_url(&url) {
+        let session = new_session_id();
+        req = req
+            .header("User-Agent", OPENCODE_USER_AGENT)
+            .header("x-opencode-session", session.as_str());
+    }
+    let response = req
+        .send()
+        .map_err(|e| format!("获取模型列表失败（网络问题？）：{e}"))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .map_err(|e| format!("读取模型列表失败：{e}"))?;
+    if !status.is_success() {
+        let hint: String = text.chars().take(300).collect();
+        return Err(format!(
+            "获取模型列表失败（HTTP {}）：{}",
+            status.as_u16(),
+            hint.trim()
+        ));
+    }
+    parse_models_response(&text, provider)
+}
+
+pub fn parse_models_response(text: &str, provider: &str) -> Result<Vec<ModelInfo>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("模型列表响应不是 JSON：{e}"))?;
+    let mut models: Vec<ModelInfo> = Vec::new();
+    if provider == "gemini" {
+        if let Some(arr) = value.get("models").and_then(|v| v.as_array()) {
+            for m in arr {
+                let raw = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let id = raw.strip_prefix("models/").unwrap_or(raw).trim();
+                if id.is_empty() {
+                    continue;
+                }
+                if let Some(methods) = m
+                    .get("supportedGenerationMethods")
+                    .and_then(|v| v.as_array())
+                {
+                    if !methods.iter().any(|x| x.as_str() == Some("generateContent")) {
+                        continue;
+                    }
+                }
+                let name = m
+                    .get("displayName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(id);
+                models.push(ModelInfo {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                });
+            }
+        }
+    } else {
+        let arr = value
+            .get("data")
+            .and_then(|v| v.as_array())
+            .or_else(|| value.as_array());
+        if let Some(arr) = arr {
+            for m in arr {
+                let Some(id) = m
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| m.get("name").and_then(|v| v.as_str()))
+                else {
+                    continue;
+                };
+                let id = id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                let base_name = m.get("name").and_then(|v| v.as_str()).unwrap_or(id);
+                let kind = m.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                let name = if !kind.is_empty() && kind != "chat" {
+                    format!("{base_name}（{kind}）")
+                } else {
+                    base_name.to_string()
+                };
+                models.push(ModelInfo {
+                    id: id.to_string(),
+                    name,
+                });
+            }
+        }
+    }
+    models.sort_by(|a, b| a.id.to_lowercase().cmp(&b.id.to_lowercase()));
+    models.dedup_by(|a, b| a.id == b.id);
+    if models.is_empty() {
+        return Err("服务商没有返回可用模型。".to_string());
+    }
+    Ok(models)
 }
 
 pub fn render_prompt(template: &str, target_language: &str) -> String {
@@ -158,40 +354,69 @@ fn replace_case_insensitive(text: &str, needle: &str, replacement: &str) -> Stri
     if needle.is_empty() {
         return text.to_string();
     }
-    let lower_text = text.to_lowercase();
     let lower_needle = needle.to_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    let mut rest_lower = lower_text.as_str();
-    while let Some(idx) = rest_lower.find(&lower_needle) {
-        // Byte indices in the lowercased string match the original for
-        // the scripts we deal with; guard against boundary panics.
-        if !rest.is_char_boundary(idx) || !rest.is_char_boundary(idx + needle.len()) {
-            break;
+    // Map byte offsets in the lowercased text back to the original text;
+    // lowercasing can change length (e.g. 'İ' -> "i\u{307}").
+    let mut lower = String::with_capacity(text.len());
+    let mut boundary: Vec<(usize, usize)> = Vec::new();
+    for (orig_idx, ch) in text.char_indices() {
+        boundary.push((lower.len(), orig_idx));
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
         }
-        out.push_str(&rest[..idx]);
-        out.push_str(replacement);
-        rest = &rest[idx + needle.len()..];
-        rest_lower = &rest_lower[idx + lower_needle.len()..];
     }
-    out.push_str(rest);
+    boundary.push((lower.len(), text.len()));
+    let orig_at = |lower_pos: usize| -> Option<usize> {
+        boundary
+            .iter()
+            .find(|(l, _)| *l == lower_pos)
+            .map(|(_, o)| *o)
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut search_from = 0usize;
+    let mut last_orig = 0usize;
+    while let Some(rel) = lower[search_from..].find(&lower_needle) {
+        let start = search_from + rel;
+        let end = start + lower_needle.len();
+        let (Some(orig_start), Some(orig_end)) = (orig_at(start), orig_at(end)) else {
+            break;
+        };
+        out.push_str(&text[last_orig..orig_start]);
+        out.push_str(replacement);
+        last_orig = orig_end;
+        search_from = end;
+    }
+    out.push_str(&text[last_orig..]);
     out
 }
 
-fn http_client() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(180))
+fn http_client(url: &str) -> Result<reqwest::blocking::Client, String> {
+    let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(180));
+    // Local services must never go through a system proxy; remote APIs
+    // should honour one (needed behind corporate / regional proxies).
+    let host = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let host = host.split('/').next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    if host == "localhost" || host == "127.0.0.1" {
+        builder = builder.no_proxy();
+    }
+    builder
         .build()
         .map_err(|e| format!("无法创建网络客户端：{e}"))
 }
 
 /// Send one batch to the provider and return the raw reply text.
+/// The HTTP request runs on a worker thread so cancellation does not wait
+/// for the request timeout; the already-built client is reused.
 fn call_provider(
     settings: &TranslationSettings,
+    client: &reqwest::blocking::Client,
+    url: &str,
     api_key: &str,
     system_prompt: &str,
     lines: &[String],
+    session_id: &str,
+    cancel: &AtomicBool,
 ) -> Result<String, String> {
     if api_key.trim().is_empty() {
         return Err("还没填写翻译服务的 API Key。".to_string());
@@ -199,9 +424,54 @@ fn call_provider(
     if settings.model.trim().is_empty() {
         return Err("请填写翻译模型名称。".to_string());
     }
-    let url = endpoint(settings)?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err("已取消".to_string());
+    }
+    let settings = (*settings).clone();
+    let client = client.clone();
+    let url = url.to_string();
+    let api_key = api_key.to_string();
+    let system_prompt = system_prompt.to_string();
+    let lines = lines.to_vec();
+    let session_id = session_id.to_string();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = call_provider_http(
+            &settings,
+            &client,
+            &url,
+            &api_key,
+            &system_prompt,
+            &lines,
+            &session_id,
+        );
+        let _ = tx.send(result);
+    });
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("已取消".to_string());
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("翻译请求线程异常退出。".to_string());
+            }
+        }
+    }
+}
+
+fn call_provider_http(
+    settings: &TranslationSettings,
+    client: &reqwest::blocking::Client,
+    url: &str,
+    api_key: &str,
+    system_prompt: &str,
+    lines: &[String],
+    session_id: &str,
+) -> Result<String, String> {
     let user_content = serde_json::to_string(lines).map_err(|e| e.to_string())?;
-    let client = http_client()?;
 
     let response = if settings.provider == "gemini" {
         let body = serde_json::json!({
@@ -213,25 +483,34 @@ fn call_provider(
             },
         });
         client
-            .post(&url)
+            .post(url)
             .header("x-goog-api-key", api_key.trim())
             .json(&body)
             .send()
     } else {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": settings.model.trim(),
             "temperature": 0.2,
             "messages": [
                 { "role": "system", "content": system_prompt },
                 { "role": "user", "content": user_content },
             ],
-            "response_format": { "type": "json_object" },
         });
-        client
-            .post(&url)
+        // Some OpenAI-compatible servers reject response_format; only use
+        // it for the first-party APIs known to accept it.
+        if settings.provider == "openai" || settings.provider == "deepseek" {
+            body["response_format"] = serde_json::json!({ "type": "json_object" });
+        }
+        let mut req = client
+            .post(url)
             .bearer_auth(api_key.trim())
-            .json(&body)
-            .send()
+            .json(&body);
+        if settings.provider == "opencode" || is_opencode_url(url) {
+            req = req
+                .header("User-Agent", OPENCODE_USER_AGENT)
+                .header("x-opencode-session", session_id);
+        }
+        req.send()
     }
     .map_err(|e| format!("翻译请求失败（网络问题？）：{e}"))?;
 
@@ -326,12 +605,21 @@ pub fn parse_translations(reply: &str, expected: usize) -> Result<Vec<String>, S
 
 fn translate_batch(
     settings: &TranslationSettings,
+    client: &reqwest::blocking::Client,
+    url: &str,
     api_key: &str,
     system_prompt: &str,
     lines: &[String],
     depth: usize,
+    cancel: &AtomicBool,
+    session_id: &str,
 ) -> Result<Vec<String>, String> {
-    let reply = call_provider(settings, api_key, system_prompt, lines)?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err("已取消".to_string());
+    }
+    let reply = call_provider(
+        settings, client, url, api_key, system_prompt, lines, session_id, cancel,
+    )?;
     match parse_translations(&reply, lines.len()) {
         Ok(translated) => Ok(translated),
         Err(err) => {
@@ -339,10 +627,12 @@ fn translate_batch(
                 // Wrong line count: split and retry each half.
                 let mid = lines.len() / 2;
                 let mut out = translate_batch(
-                    settings, api_key, system_prompt, &lines[..mid], depth + 1,
+                    settings, client, url, api_key, system_prompt, &lines[..mid], depth + 1,
+                    cancel, session_id,
                 )?;
                 out.extend(translate_batch(
-                    settings, api_key, system_prompt, &lines[mid..], depth + 1,
+                    settings, client, url, api_key, system_prompt, &lines[mid..], depth + 1,
+                    cancel, session_id,
                 )?);
                 Ok(out)
             } else {
@@ -352,14 +642,14 @@ fn translate_batch(
     }
 }
 
-/// Plan batches of cue indices: at most 40 cues and ~6000 characters each.
+/// Plan batches of cue indices: at most 80 cues and ~12000 characters each.
 pub fn plan_batches(cues: &[Cue]) -> Vec<(usize, usize)> {
     let mut batches = Vec::new();
     let mut start = 0usize;
     let mut chars = 0usize;
     for (i, cue) in cues.iter().enumerate() {
         let len = cue.text.chars().count();
-        if i > start && (i - start >= 40 || chars + len > 6000) {
+        if i > start && (i - start >= MAX_BATCH_CUES || chars + len > MAX_BATCH_CHARS) {
             batches.push((start, i));
             start = i;
             chars = 0;
@@ -372,8 +662,19 @@ pub fn plan_batches(cues: &[Cue]) -> Vec<(usize, usize)> {
     batches
 }
 
+fn normalize_batch(lines: &[String], mut batch: Vec<String>) -> Vec<String> {
+    // Never leave a cue blank: fall back to the original line.
+    for (i, line) in batch.iter_mut().enumerate() {
+        if line.trim().is_empty() {
+            *line = lines.get(i).cloned().unwrap_or_default();
+        }
+    }
+    batch
+}
+
 /// Translate all cues, preserving timestamps. `on_progress(done, total)`
-/// is called after each batch.
+/// is called after each batch. Up to `settings.concurrency` batches are
+/// sent at once; results and progress still follow the original order.
 pub fn translate_cues<F: FnMut(usize, usize)>(
     settings: &TranslationSettings,
     api_key: &str,
@@ -382,25 +683,123 @@ pub fn translate_cues<F: FnMut(usize, usize)>(
     mut on_progress: F,
 ) -> Result<Vec<String>, String> {
     let system_prompt = prompt_with_glossary(&settings.prompt, &settings.target_language, &settings.glossary);
+    let url = endpoint(settings)?;
+    let client = http_client(&url)?;
+    let session_id = new_session_id();
     let batches = plan_batches(cues);
-    let mut translated: Vec<String> = Vec::with_capacity(cues.len());
-    for (start, end) in &batches {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("已取消".to_string());
+    if batches.is_empty() {
+        return Ok(Vec::new());
+    }
+    let concurrency = settings
+        .concurrency
+        .clamp(1, MAX_TRANSLATION_CONCURRENCY)
+        .min(batches.len());
+    if concurrency == 1 {
+        let mut translated: Vec<String> = Vec::with_capacity(cues.len());
+        for (start, end) in &batches {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("已取消".to_string());
+            }
+            let lines: Vec<String> = cues[*start..*end]
+                .iter()
+                .map(|c| c.text.replace('\n', " "))
+                .collect();
+            let batch = translate_batch(
+                settings, &client, &url, api_key, &system_prompt, &lines, 0, cancel, &session_id,
+            )?;
+            let batch = normalize_batch(&lines, batch);
+            translated.extend(batch);
+            on_progress(translated.len(), cues.len());
         }
-        let lines: Vec<String> = cues[*start..*end]
-            .iter()
-            .map(|c| c.text.replace('\n', " "))
-            .collect();
-        let mut batch = translate_batch(settings, api_key, &system_prompt, &lines, 0)?;
-        // Never leave a cue blank: fall back to the original line.
-        for (i, line) in batch.iter_mut().enumerate() {
-            if line.trim().is_empty() {
-                *line = lines[i].clone();
+        return Ok(translated);
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err("已取消".to_string());
+    }
+
+    let stop = AtomicBool::new(false);
+    let next_batch = std::sync::Mutex::new(0usize);
+    let (tx, rx) = mpsc::channel::<(usize, Result<Vec<String>, String>)>();
+    let (results, first_error) = std::thread::scope(|scope| {
+        for _ in 0..concurrency {
+            let tx = tx.clone();
+            let stop = &stop;
+            let next_batch = &next_batch;
+            let client = &client;
+            let url = url.as_str();
+            let system_prompt = system_prompt.as_str();
+            let session_id = session_id.as_str();
+            let batches = &batches;
+            scope.spawn(move || loop {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let index = {
+                    let mut next = next_batch.lock().unwrap();
+                    if *next >= batches.len() {
+                        break;
+                    }
+                    let i = *next;
+                    *next += 1;
+                    i
+                };
+                let (start, end) = batches[index];
+                let lines: Vec<String> = cues[start..end]
+                    .iter()
+                    .map(|c| c.text.replace('\n', " "))
+                    .collect();
+                let outcome = translate_batch(
+                    settings, client, url, api_key, system_prompt, &lines, 0, stop, session_id,
+                )
+                .map(|batch| normalize_batch(&lines, batch));
+                let failed = outcome.is_err();
+                if tx.send((index, outcome)).is_err() || failed {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+        let mut results: Vec<Option<Vec<String>>> = vec![None; batches.len()];
+        let mut first_error: Option<String> = None;
+        let mut done_cues = 0usize;
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                stop.store(true, Ordering::SeqCst);
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok((index, outcome)) => match outcome {
+                    Ok(batch) => {
+                        if results[index].is_none() {
+                            done_cues += batch.len();
+                            results[index] = Some(batch);
+                            on_progress(done_cues.min(cues.len()), cues.len());
+                        }
+                    }
+                    Err(err) => {
+                        stop.store(true, Ordering::SeqCst);
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                },
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
+        (results, first_error)
+    });
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err("已取消".to_string());
+    }
+    let mut translated: Vec<String> = Vec::with_capacity(cues.len());
+    for (index, slot) in results.into_iter().enumerate() {
+        let Some(batch) = slot else {
+            return Err(format!("翻译批次 {} 未完成", index + 1));
+        };
         translated.extend(batch);
-        on_progress(translated.len(), cues.len());
     }
     Ok(translated)
 }
@@ -438,7 +837,13 @@ pub fn test_translation(
 ) -> Result<String, String> {
     let system_prompt = prompt_with_glossary(&settings.prompt, &settings.target_language, &settings.glossary);
     let lines = vec!["你好，这是一条测试字幕。".to_string()];
-    let out = translate_batch(settings, api_key, &system_prompt, &lines, 0)?;
+    let cancel = AtomicBool::new(false);
+    let url = endpoint(settings)?;
+    let client = http_client(&url)?;
+    let session_id = new_session_id();
+    let out = translate_batch(
+        settings, &client, &url, api_key, &system_prompt, &lines, 0, &cancel, &session_id,
+    )?;
     Ok(out.into_iter().next().unwrap_or_default())
 }
 
@@ -483,9 +888,16 @@ mod tests {
     fn batches_respect_limits() {
         let cues: Vec<Cue> = (0..100).map(|_| cue("测试字幕")).collect();
         let batches = plan_batches(&cues);
-        assert_eq!(batches.len(), 3);
-        assert_eq!(batches[0], (0, 40));
-        assert_eq!(batches[2].1, 100);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0], (0, 80));
+        assert_eq!(batches[1], (80, 100));
+    }
+
+    #[test]
+    fn batches_respect_character_limit() {
+        let long = "a".repeat(1300);
+        let cues: Vec<Cue> = (0..10).map(|_| cue(&long)).collect();
+        assert_eq!(plan_batches(&cues), vec![(0, 9), (9, 10)]);
     }
 
     #[test]
@@ -590,5 +1002,172 @@ mod tests {
         );
         settings.base_url = "http://example.com/v1".to_string();
         assert!(endpoint(&settings).is_err());
+        for ok in ["http://localhost:8080/v1", "http://127.0.0.1:9000/v1"] {
+            settings.base_url = ok.to_string();
+            assert!(endpoint(&settings).is_ok(), "{ok}");
+        }
+        for bad in ["http://localhost.evil.com/v1", "http://127.0.0.10/v1"] {
+            settings.base_url = bad.to_string();
+            assert!(endpoint(&settings).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn case_insensitive_replace_maps_lowercase_boundaries() {
+        assert_eq!(replace_case_insensitive("İX", "x", "y"), "İy");
+        assert_eq!(replace_case_insensitive("用chatgpt聊天", "ChatGPT", "ChatGPT"), "用ChatGPT聊天");
+    }
+
+    #[test]
+    fn opencode_endpoint_and_models_parsing() {
+        let settings = TranslationSettings {
+            provider: "opencode".to_string(),
+            model: "deepseek-v4.1-flash".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            endpoint(&settings).unwrap(),
+            "https://opencode.ai/inference/go/openai/v1/chat/completions"
+        );
+        let openai = r#"{"data":[{"id":"gpt-b"},{"id":"gpt-a"}]}"#;
+        let models = parse_models_response(openai, "openai").unwrap();
+        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["gpt-a", "gpt-b"]);
+        let gemini = r#"{"models":[{"name":"models/gemini-2.5-flash","displayName":"Gemini Flash","supportedGenerationMethods":["generateContent"]},{"name":"models/text-embedding","supportedGenerationMethods":["embedContent"]}]}"#;
+        let models = parse_models_response(gemini, "gemini").unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "gemini-2.5-flash");
+        let opencode = r#"{"data":[{"id":"glm-5.3","name":"GLM-5.3","type":"chat"},{"id":"qwen3-embedding-8b","name":"Qwen Embedding","type":"embedding"}]}"#;
+        let models = parse_models_response(opencode, "opencode").unwrap();
+        assert_eq!(models.len(), 2);
+        assert!(models.iter().any(|m| m.id == "glm-5.3"));
+        assert!(models.iter().any(|m| m.name.contains("embedding")));
+        assert_ne!(new_session_id(), new_session_id());
+        assert!(new_session_id().starts_with("ses_"));
+    }
+
+    #[test]
+    fn cancelled_translation_returns_early() {
+        let settings = TranslationSettings {
+            provider: "custom".to_string(),
+            base_url: "http://127.0.0.1:1/v1".to_string(),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(true);
+        let cues = vec![cue("hello")];
+        let err = translate_cues(&settings, "key", &cues, &cancel, |_, _| {}).unwrap_err();
+        assert_eq!(err, "已取消");
+    }
+
+    #[test]
+    fn parallel_batches_preserve_order_and_use_configured_concurrency() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let cues: Vec<Cue> = (0..320).map(|i| cue(&format!("line {i}"))).collect();
+        let batches = plan_batches(&cues);
+        assert_eq!(batches.len(), 4);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let active_srv = active.clone();
+        let max_srv = max_active.clone();
+        let server = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..batches.len() {
+                let (mut stream, _) = listener.accept().unwrap();
+                let active = active_srv.clone();
+                let max_active = max_srv.clone();
+                handles.push(std::thread::spawn(move || {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(now, Ordering::SeqCst);
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_length = 0usize;
+                    loop {
+                        let n = stream.read(&mut chunk).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                                for line in headers.lines() {
+                                    if let Some(v) = line.strip_prefix("content-length:") {
+                                        content_length = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(start) = header_end {
+                            if buf.len() >= start + content_length {
+                                break;
+                            }
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&buf);
+                    let body_start = request.find("\r\n\r\n").unwrap() + 4;
+                    let value: serde_json::Value =
+                        serde_json::from_str(&request[body_start..]).unwrap();
+                    let user: Vec<String> = serde_json::from_str(
+                        value["messages"][1]["content"].as_str().unwrap(),
+                    )
+                    .unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    let translations: Vec<String> =
+                        user.iter().map(|s| format!("译:{s}")).collect();
+                    let content = serde_json::json!({ "translations": translations }).to_string();
+                    let response_body =
+                        serde_json::json!({ "choices": [{ "message": { "content": content } }] })
+                            .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
+                        response_body.len(),
+                        response_body
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+
+        let settings = TranslationSettings {
+            provider: "custom".to_string(),
+            model: "mock-model".to_string(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            target_language: "英语".to_string(),
+            concurrency: 4,
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let progress = std::sync::Mutex::new(Vec::new());
+        let started = Instant::now();
+        let translated = translate_cues(&settings, "test-key", &cues, &cancel, |done, total| {
+            progress.lock().unwrap().push((done, total));
+        })
+        .unwrap();
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+        assert_eq!(translated.len(), cues.len());
+        assert_eq!(translated[0], "译:line 0");
+        assert_eq!(translated[319], "译:line 319");
+        assert!(
+            max_active.load(Ordering::SeqCst) >= 2,
+            "batches did not run concurrently"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(850),
+            "expected parallel batches, took {elapsed:?}"
+        );
+        let progress = progress.lock().unwrap();
+        assert_eq!(progress.last(), Some(&(cues.len(), cues.len())));
     }
 }

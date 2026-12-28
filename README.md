@@ -3,14 +3,18 @@
 把视频拖进窗口，自动在视频同目录生成同名 `.srt` 字幕。桌面应用（Tauri），
 全程在本地显卡上运行，不上传任何文件。
 
-界面是左右分栏工作台，左边三个功能、底部设置：
+界面是左右分栏工作台，左边四个功能、底部设置：
 
 1. **视频生成字幕** — 拖视频出原文字幕。
 2. **视频生成翻译字幕** — 拖视频，识别后自动翻译，出双语或仅译文字幕。
 3. **字幕翻译** — 拖已有 `.srt` / `.vtt` / `.ass` 字幕文件只翻译，译文生成在
    原文件旁边（如 `movie.en.srt` → `movie.en.zh.srt`）。
+4. **字幕压进视频** — 把 `.srt` / `.vtt` / `.ass` 直接压进画面生成 `视频名.subtitled.mp4`；
+   自动匹配视频旁的同名或带语言后缀的字幕（如 `视频名.zh.srt`、`视频名.en.zh.srt`，
+   优先当前翻译目标语言并忽略 `.original` 备份），有多个候选时在队列里选择后开始；
+   内置 9 套样式预设，可自定义字号和字体颜色，导出时优先使用 NVIDIA CUDA 解码与 NVENC 编码。
 
-每个功能有自己的队列，任务依次执行不抢显卡；设置里分「识别模型」和
+每个功能有自己的队列，可在设置里调整最大并发任务数；设置里分「识别模型」和
 「翻译」两页，配一次即可。模型在应用启动后自动加载并常驻显卡，直到退出，
 多个文件连续生成不用反复加载。
 
@@ -56,14 +60,17 @@ v0.5.0 新增：
 - **翻译服务**：OpenAI、Gemini、DeepSeek，或任意 OpenAI 兼容接口
   （填 Base URL）。模型名称可改，API Key 保存到系统凭据管理器
   （Windows 凭据管理器），不写进配置文件。
+- **翻译并发数**：设置「翻译」页可调 1–8 路同时翻译，默认 4 路；
+  每批最多 80 条并校验条数，调大更快，过高可能触发服务商限流。
+- **多模型**：设置「翻译」页获取模型后可勾选多个；功能 ②③ 顶部可选择本次翻译使用的模型。
 - **提示词可修改**：默认提示词要求逐条对应、只输出 JSON；
   `{target_language}` 会替换成目标语言。改坏了可以一键恢复默认。
 - 点「测试连接」可以先验证服务、模型和 Key 是否可用。
 - 翻译按批进行并校验条数对齐；某批条数不对会自动拆小重试。
   翻译整体失败时仍会生成原文字幕，不会白跑一趟识别。
 
-建议：NVIDIA 显卡、显存 ≥ 6 GB（RTX 4070 12 GB 很宽裕）。没有独显时
-会自动用 CPU，速度会慢很多。
+建议：NVIDIA 显卡、显存 ≥ 6 GB（RTX 4070 12 GB 很宽裕）。GGUF 量化模型
+只使用 CUDA 版 llama.cpp 推理，不会回退到 CPU 或 Vulkan；驱动需支持 CUDA 13。
 
 ## 架构（纯 Rust，无 Python）
 
@@ -71,15 +78,15 @@ v0.5.0 新增：
 | --- | --- |
 | 图形界面 | Tauri 2 + 原生 HTML/CSS/JS（`src/`） |
 | 后端逻辑 | Rust（`src-tauri/src/`）：模型配置校验、文件选择、任务调度、取消 |
-| 抽音轨 / 静音检测 | 安装包内置的 **ffmpeg**（Tauri `externalBin` sidecar），由 Rust 调用 |
-| 分段 | Rust 按静音切分语音段（最长 10 秒，长段在最安静处切开） |
+| 抽音轨 / 静音检测 | 安装包内置的 **ffmpeg**（Tauri `externalBin` sidecar），一次调用同时提取 16 kHz 音频并检测静音区间 |
+| 分段 | Rust 按静音切分语音段（最长 20 秒，合并短停顿，长段在最安静处切开） |
 | 语音识别（全量） | [`qwen3-asr`](https://docs.rs/crate/qwen3-asr) 纯 Rust 引擎（candle），Windows 版启用 CUDA 显卡加速 |
-| 语音识别（GGUF） | 安装包内置 llama.cpp Vulkan 版（`src-tauri/src/llama.rs` 调用其本地服务），跑 ggml-org 布局的 GGUF 主模型 + mmproj 对 |
+| 语音识别（GGUF） | 安装包内置 llama.cpp CUDA 13.5 版（`src-tauri/src/llama.rs` 调用其本地服务，4 个并行槽位、按段长限制 `max_tokens`），跑 ggml-org 布局的 GGUF 主模型 + mmproj 对 |
 | 字幕生成 | Rust 断句 + SRT/VTT/TXT 渲染（`src-tauri/src/subtitle.rs`） |
 | 翻译 | Rust 调用 OpenAI / Gemini / DeepSeek / OpenAI 兼容接口（`src-tauri/src/translate.rs`），提示词可改，输出译文或双语字幕 |
 | 模型文件 | 不打包，用户首次打开时配置本地文件夹，路径会被记住 |
 
-字幕时间轴来自语音段的起止时间（静音切分），单段最长 10 秒，长文本会按
+字幕时间轴来自语音段的起止时间（静音切分），单段最长 20 秒，长文本会按
 句子再拆分并按字数分配时间。
 
 ## 构建安装包（GitHub Actions）
@@ -88,7 +95,7 @@ v0.5.0 新增：
 **Build Windows installer**，流水线会：
 
 1. 安装 Rust 和 CUDA Toolkit 12.8；
-2. 下载 LGPL 静态版 ffmpeg 和 llama.cpp Vulkan 版，打包进安装包；
+2. 下载 LGPL 静态版 ffmpeg、llama.cpp CUDA 13.5 版（含 CUDA 运行库）和 sherpa-onnx，打包进安装包；
 3. 生成应用图标，跑 Rust 单元测试；
 4. `cargo tauri build --features cuda --bundles nsis` 生成 NSIS 安装包；
 5. 上传为构建产物 `qwen3-asr-subtitle-windows-installer`；
@@ -99,8 +106,9 @@ v0.5.0 新增：
 前置：Rust stable、（Windows 显卡版）CUDA Toolkit 12.8。
 
 ```bash
-# 1. 准备打包用的 ffmpeg
+# 1. 准备打包用的 ffmpeg、CUDA 版 llama.cpp 与 sherpa-onnx
 ./scripts/fetch-ffmpeg.sh          # Windows: powershell -File scripts/fetch-ffmpeg.ps1
+# Windows 还需：powershell -File scripts/fetch-llama.ps1 和 scripts/fetch-sherpa.ps1
 # 2. 生成图标
 python3 scripts/generate-icon.py
 cargo install tauri-cli --version "^2" --locked
@@ -119,7 +127,7 @@ cargo tauri build --features cuda --bundles nsis
 src/                     前端界面（拖拽、语言选择、进度、模型配置）
 src-tauri/src/lib.rs     Tauri 命令与任务调度
 src-tauri/src/config.rs  模型文件夹校验与配置持久化
-src-tauri/src/pipeline.rs ffmpeg 抽音轨、静音分段、逐段识别
+src-tauri/src/pipeline.rs ffmpeg 单次抽音轨+静音检测、分段、并行识别
 src-tauri/src/subtitle.rs 字幕断句与 SRT/VTT/TXT 渲染（含单元测试）
 src-tauri/src/translate.rs 第三方模型翻译：分批、条数校验、双语合并（含单元测试）
 scripts/                 构建期脚本（下载 ffmpeg、生成图标）

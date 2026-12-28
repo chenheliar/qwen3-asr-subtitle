@@ -45,6 +45,10 @@ jobs:
         shell: pwsh
         run: ./scripts/fetch-llama.ps1
 
+      - name: Fetch bundled sherpa-onnx (speaker diarization)
+        shell: pwsh
+        run: ./scripts/fetch-sherpa.ps1
+
       - name: Generate app icon
         shell: pwsh
         run: |
@@ -84,8 +88,10 @@ jobs:
       - name: Build NSIS installer (CUDA)
         env:
           # GitHub runners have no GPU/nvidia-smi; bindgen_cuda needs the
-          # target compute capability explicitly (89 = RTX 40 series).
-          CUDA_COMPUTE_CAP: "89"
+          # target compute capability explicitly. 80 = Ampere baseline: the
+          # kernels are built as PTX, which JITs forward on RTX 30/40/50;
+          # 89 only covered RTX 40 and could not run on RTX 30.
+          CUDA_COMPUTE_CAP: "80"
         run: cargo tauri build --features cuda --bundles nsis
 
       - name: Upload installer artifact

@@ -108,10 +108,7 @@ fn split_text(text: &str, max_chars: usize) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     for sentence in sentences {
         if sentence.chars().count() > max_chars {
-            let chars: Vec<char> = sentence.chars().collect();
-            for chunk in chars.chunks(max_chars) {
-                parts.push(chunk.iter().collect::<String>().trim().to_string());
-            }
+            parts.extend(hard_split(&sentence, max_chars));
         } else {
             let fits = parts
                 .last()
@@ -125,6 +122,43 @@ fn split_text(text: &str, max_chars: usize) -> Vec<String> {
         }
     }
     parts.into_iter().filter(|p| !p.is_empty()).collect()
+}
+
+/// Split an over-long sentence. Prefers the last space that still leaves a
+/// reasonably sized chunk so space-delimited languages are not cut mid-word;
+/// falls back to a character cut for CJK text without spaces.
+fn hard_split(sentence: &str, max_chars: usize) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut rest = sentence.trim();
+    while rest.chars().count() > max_chars {
+        let mut cut = rest.len();
+        let mut last_space = None;
+        let mut count = 0usize;
+        for (idx, ch) in rest.char_indices() {
+            if count >= max_chars {
+                cut = idx;
+                break;
+            }
+            if ch == ' ' {
+                last_space = Some(idx);
+            }
+            count += 1;
+        }
+        if let Some(space) = last_space {
+            if rest[..space].chars().count() >= max_chars / 2 {
+                cut = space;
+            }
+        }
+        let piece = rest[..cut].trim();
+        if !piece.is_empty() {
+            parts.push(piece.to_string());
+        }
+        rest = rest[cut..].trim_start();
+    }
+    if !rest.is_empty() {
+        parts.push(rest.to_string());
+    }
+    parts
 }
 
 fn format_timestamp(seconds: f64, separator: char) -> String {
@@ -330,6 +364,42 @@ mod tests {
         assert!(render_srt(&cues).contains("00:00:01,000 --> 00:00:02,500"));
         assert!(render_vtt(&cues).starts_with("WEBVTT"));
     }
+
+    #[test]
+    fn long_english_splits_on_word_boundaries() {
+        let text = "The quick brown fox jumps over the lazy dog and keeps on running";
+        let cues = segment_to_cues(0.0, 12.0, text);
+        assert!(cues.len() > 1);
+        let joined = cues
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(joined, text);
+        let words: Vec<&str> = text.split_whitespace().collect();
+        for cue in &cues {
+            for word in cue.text.split_whitespace() {
+                assert!(words.contains(&word), "word split across cues: {word}");
+            }
+        }
+    }
+
+    #[test]
+    fn ass_rewrite_keeps_styles_and_updates_text() {
+        let original = "[Script Info]\nTitle: t\nStyle: Custom,Arial,40\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.50,Top,,1,2,3,,{\\an8}Hello, world\nComment: 0,0:00:00.00,0:00:01.00,Top,,0,0,0,,note\n";
+        let cues = vec![Cue { start: 1.0, end: 2.5, text: "你好\n世界".into() }];
+        let rewritten = rewrite_ass_dialogues(original, &cues, false).unwrap();
+        assert!(rewritten.contains("Style: Custom,Arial,40"));
+        assert!(rewritten.contains(
+            "Dialogue: 0,0:00:01.00,0:00:02.50,Top,,1,2,3,,你好\\N世界"
+        ));
+        assert!(rewritten.contains("Comment: 0,0:00:00.00,0:00:01.00,Top,,0,0,0,,note"));
+        let edited = vec![Cue { start: 2.0, end: 3.25, text: "改了".into() }];
+        let updated = rewrite_ass_dialogues(original, &edited, true).unwrap();
+        assert!(updated.contains("Dialogue: 0,0:00:02.00,0:00:03.25,Top,,1,2,3,,改了"));
+        // A mismatched cue count tells the caller to fall back.
+        assert!(rewrite_ass_dialogues(original, &[], false).is_none());
+    }
 }
 
 /// Parse an SRT, VTT or ASS subtitle file into cues. Tolerant of BOM, CRLF,
@@ -439,18 +509,22 @@ pub fn language_code(target_language: &str) -> String {
     .to_string()
 }
 
-/// Parse ASS Dialogue lines. Handles the standard Format field order
-/// (and a custom one declared in the file), strips override tags
-/// `{...}` and converts `\\N` back to newlines.
-pub fn parse_ass(content: &str) -> Vec<Cue> {
-    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
-    let mut fields: Vec<String> = [
+fn default_ass_fields() -> Vec<String> {
+    [
         "Layer", "Start", "End", "Style", "Name", "MarginL", "MarginR",
         "MarginV", "Effect", "Text",
     ]
     .iter()
     .map(|f| f.to_string())
-    .collect();
+    .collect()
+}
+
+/// Parse ASS Dialogue lines. Handles the standard Format field order
+/// (and a custom one declared in the file), strips override tags
+/// `{...}` and converts `\\N` back to newlines.
+pub fn parse_ass(content: &str) -> Vec<Cue> {
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let mut fields = default_ass_fields();
     let mut in_events = false;
     let mut cues = Vec::new();
     for line in normalized.lines() {
@@ -496,6 +570,90 @@ pub fn parse_ass(content: &str) -> Vec<Cue> {
         }
     }
     cues
+}
+
+/// Rewrite the Dialogue lines that `parse_ass` turns into cues, in order,
+/// keeping every other line and field (styles, layers, margins, comments)
+/// intact. `update_times` also rewrites Start/End (editor saves); otherwise
+/// only Text is replaced (translation). Returns `None` when the number of
+/// matched Dialogue lines differs from `cues.len()` so the caller can fall
+/// back to a full render.
+pub fn rewrite_ass_dialogues(original: &str, cues: &[Cue], update_times: bool) -> Option<String> {
+    let original = original.trim_start_matches('\u{feff}');
+    let normalized = original.replace("\r\n", "\n").replace('\r', "\n");
+    let mut fields = default_ass_fields();
+    let mut in_events = false;
+    let mut matched = 0usize;
+    let mut out: Vec<String> = Vec::new();
+    for raw in normalized.split('\n') {
+        let line = raw.trim();
+        let mut replaced: Option<String> = None;
+        if line.starts_with('[') {
+            in_events = line.eq_ignore_ascii_case("[Events]");
+        } else if in_events {
+            if let Some(rest) = line.strip_prefix("Format:") {
+                fields = rest.split(',').map(|f| f.trim().to_string()).collect();
+            } else if let Some(rest) = line.strip_prefix("Dialogue:") {
+                let rest = rest.trim_start();
+                let parts: Vec<&str> = rest.splitn(fields.len(), ',').collect();
+                if parts.len() >= fields.len() {
+                    let get = |name: &str| -> &str {
+                        fields
+                            .iter()
+                            .position(|f| f.eq_ignore_ascii_case(name))
+                            .map(|i| parts[i].trim())
+                            .unwrap_or("")
+                    };
+                    let text = strip_ass_tags(get("Text"))
+                        .replace("\\N", "\n")
+                        .replace("\\n", "\n")
+                        .replace("\\h", " ");
+                    let valid = matches!(
+                        (parse_timestamp(get("Start")), parse_timestamp(get("End"))),
+                        (Some(start), Some(end)) if end > start
+                    ) && !text.trim().is_empty();
+                    if valid {
+                        if let (Some(cue), Some(text_idx)) = (
+                            cues.get(matched),
+                            fields
+                                .iter()
+                                .position(|f| f.eq_ignore_ascii_case("Text")),
+                        ) {
+                            let mut new_parts: Vec<String> =
+                                parts.iter().map(|p| p.to_string()).collect();
+                            if update_times {
+                                if let Some(i) = fields
+                                    .iter()
+                                    .position(|f| f.eq_ignore_ascii_case("Start"))
+                                {
+                                    new_parts[i] = format_ass_timestamp(cue.start);
+                                }
+                                if let Some(i) = fields
+                                    .iter()
+                                    .position(|f| f.eq_ignore_ascii_case("End"))
+                                {
+                                    new_parts[i] = format_ass_timestamp(cue.end);
+                                }
+                            }
+                            new_parts[text_idx] = cue
+                                .text
+                                .replace('{', "(")
+                                .replace('}', ")")
+                                .replace('\n', "\\N");
+                            replaced = Some(format!("Dialogue: {}", new_parts.join(",")));
+                        }
+                        matched += 1;
+                    }
+                }
+            }
+        }
+        out.push(replaced.unwrap_or_else(|| raw.to_string()));
+    }
+    if matched == cues.len() {
+        Some(out.join("\n"))
+    } else {
+        None
+    }
 }
 
 fn strip_ass_tags(line: &str) -> String {

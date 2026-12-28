@@ -7,6 +7,7 @@ src-tauri/binaries/ffmpeg-*
 src-tauri/binaries/ffmpeg.exe
 src-tauri/binaries/ffmpeg
 src-tauri/binaries/llama/
+src-tauri/binaries/sherpa/
 src-tauri/binaries/cuda/*.dll
 
 # Generated icons (see scripts/generate-icon.py + `cargo tauri icon`)

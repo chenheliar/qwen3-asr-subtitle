@@ -1,15 +1,46 @@
 //! GGUF inference through the bundled llama.cpp server.
 //!
 //! The ggml-org GGUF layout (main model + `mmproj` audio encoder) runs
-//! on llama.cpp's multimodal pipeline, so the installer ships the
-//! llama.cpp Vulkan build next to ffmpeg. The server is started once
-//! per job on a loopback port, segments are sent as WAV audio, and it
-//! is killed when the job ends or is cancelled.
+//! on llama.cpp's multimodal pipeline. Only the CUDA build is used: CPU
+//! fallback is intentionally not attempted. The resident server exposes
+//! several parallel slots so segments/jobs can be transcribed concurrently.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// Number of parallel llama-server slots (kept in sync with the pipeline's
+/// per-file segment parallelism).
+pub const PARALLEL_SLOTS: usize = 4;
+
+/// PID of the resident llama.cpp server, used to stop it when the app exits.
+pub static RESIDENT_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Stop the resident server if it is still alive (covers exit during load,
+/// when the state mutex is still held).
+pub fn kill_resident_server() {
+    let pid = RESIDENT_PID.swap(0, Ordering::SeqCst);
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    }
+}
 
 /// Locate the bundled llama.cpp server binary.
 pub fn find_llama_server(exe_dir: Option<&Path>, resource_dir: Option<&Path>) -> Option<PathBuf> {
@@ -29,15 +60,22 @@ pub fn find_llama_server(exe_dir: Option<&Path>, resource_dir: Option<&Path>) ->
 }
 
 pub struct LlamaServer {
-    child: Child,
+    /// Only the process handle is guarded; HTTP requests run concurrently.
+    child: Mutex<Child>,
     port: u16,
     client: reqwest::blocking::Client,
 }
 
 impl Drop for LlamaServer {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut child = match self.child.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let pid = child.id();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = RESIDENT_PID.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
 }
 
@@ -49,12 +87,8 @@ fn free_port() -> Result<u16, String> {
 
 impl LlamaServer {
     pub fn start(binary: &Path, model: &Path, mmproj: &Path) -> Result<Self, String> {
-        // GPU first; if the Vulkan device is unusable the server exits
-        // during load, so retry on CPU rather than failing the job.
-        match Self::start_with_ngl(binary, model, mmproj, 99) {
-            Ok(server) => Ok(server),
-            Err(_) => Self::start_with_ngl(binary, model, mmproj, 0),
-        }
+        // CUDA only — never fall back to CPU or another backend.
+        Self::start_with_ngl(binary, model, mmproj, 99)
     }
 
     fn start_with_ngl(
@@ -82,7 +116,8 @@ impl LlamaServer {
                 "--host", "127.0.0.1",
                 "--port", &port.to_string(),
                 "-ngl", &ngl.to_string(),
-                "-c", "4096",
+                "-c", "8192",
+                "--parallel", &PARALLEL_SLOTS.to_string(),
                 "--jinja",
                 "--no-webui",
             ])
@@ -97,24 +132,32 @@ impl LlamaServer {
         let child = cmd
             .spawn()
             .map_err(|e| format!("无法启动 llama.cpp 引擎：{e}"))?;
+        RESIDENT_PID.store(child.id(), Ordering::SeqCst);
         let client = reqwest::blocking::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(300))
             .build()
             .map_err(|e| e.to_string())?;
-        let mut server = LlamaServer { child, port, client };
+        let server = LlamaServer {
+            child: Mutex::new(child),
+            port,
+            client,
+        };
         server.wait_ready()?;
         Ok(server)
     }
 
-    fn wait_ready(&mut self) -> Result<(), String> {
+    fn wait_ready(&self) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(180);
         let url = format!("http://127.0.0.1:{}/health", self.port);
         loop {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                return Err(format!(
-                    "llama.cpp 引擎启动失败（退出码 {status}），请确认 GGUF 模型文件完整。"
-                ));
+            {
+                let mut child = self.child.lock().unwrap();
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(format!(
+                        "CUDA 版 llama.cpp 引擎启动失败（退出码 {status}），请确认 NVIDIA 驱动支持 CUDA 且 GGUF 模型文件完整。"
+                    ));
+                }
             }
             if let Ok(response) = self.client.get(&url).send() {
                 if response.status().is_success() {
@@ -136,11 +179,13 @@ impl LlamaServer {
         language: Option<&str>,
     ) -> Result<(String, String), String> {
         let wav = encode_wav(samples);
+        let seg_secs = samples.len() as f64 / 16_000.0;
+        let max_tokens = ((seg_secs * 28.0) as usize).clamp(128, 512);
         // Preferred: OpenAI-style audio transcription endpoint, which
         // accepts a language hint.
-        match self.transcribe_via_audio_endpoint(&wav, language) {
+        match self.transcribe_via_audio_endpoint(&wav, language, max_tokens) {
             Ok(result) => Ok(result),
-            Err(_) => self.transcribe_via_chat(&wav),
+            Err(_) => self.transcribe_via_chat(&wav, max_tokens),
         }
     }
 
@@ -148,6 +193,7 @@ impl LlamaServer {
         &self,
         wav: &[u8],
         language: Option<&str>,
+        max_tokens: usize,
     ) -> Result<(String, String), String> {
         let url = format!("http://127.0.0.1:{}/v1/audio/transcriptions", self.port);
         let part = reqwest::blocking::multipart::Part::bytes(wav.to_vec())
@@ -156,7 +202,8 @@ impl LlamaServer {
             .map_err(|e| e.to_string())?;
         let mut form = reqwest::blocking::multipart::Form::new()
             .part("file", part)
-            .text("response_format", "json");
+            .text("response_format", "json")
+            .text("max_tokens", max_tokens.to_string());
         if let Some(code) = language.and_then(language_code) {
             form = form.text("language", code);
         }
@@ -179,7 +226,11 @@ impl LlamaServer {
         Ok(split_language_prefix(raw))
     }
 
-    fn transcribe_via_chat(&self, wav: &[u8]) -> Result<(String, String), String> {
+    fn transcribe_via_chat(
+        &self,
+        wav: &[u8],
+        max_tokens: usize,
+    ) -> Result<(String, String), String> {
         let url = format!("http://127.0.0.1:{}/v1/chat/completions", self.port);
         let body = serde_json::json!({
             "messages": [{
@@ -191,7 +242,7 @@ impl LlamaServer {
                 ],
             }],
             "temperature": 0,
-            "max_tokens": 512,
+            "max_tokens": max_tokens,
         });
         let response = self
             .client
