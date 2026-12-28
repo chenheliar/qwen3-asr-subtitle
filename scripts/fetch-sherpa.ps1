@@ -18,7 +18,14 @@ New-Item -ItemType Directory -Force -Path $dest | Out-Null
 function Get-PinnedFile([string]$Url, [string]$OutFile, [string]$Sha256) {
     if (-not (Test-Path $OutFile) -or ((Get-FileHash -Algorithm SHA256 -Path $OutFile).Hash.ToLower() -ne $Sha256)) {
         Write-Host "Downloading $Url ..."
-        Invoke-WebRequest -Uri $Url -OutFile $OutFile
+        # -sS keeps the progress meter off stderr; --http1.1 +
+        # Connection: close avoid the connection staying open after the
+        # body is complete (observed in CI: download reaches 100% but
+        # curl never exits, then --retry repeats the hang for ~45 min).
+        # --max-time/--speed-time bound every attempt.
+        & curl.exe -sS -L --fail --http1.1 -H "Connection: close" --retry 2 --retry-delay 5 --connect-timeout 30 --max-time 300 --speed-limit 1024 --speed-time 60 -o $OutFile $Url
+        if ($LASTEXITCODE -ne 0) { throw "sherpa-onnx download failed" }
+        Write-Host "Downloaded $((Get-Item $OutFile).Length) bytes -> $OutFile"
     }
     $actual = (Get-FileHash -Algorithm SHA256 -Path $OutFile).Hash.ToLower()
     if ($actual -ne $Sha256) {
@@ -36,6 +43,7 @@ $sherpaDir = Join-Path $tmp "sherpa-win"
 if (Test-Path $sherpaDir) { Remove-Item -Recurse -Force $sherpaDir }
 New-Item -ItemType Directory -Force -Path $sherpaDir | Out-Null
 & tar.exe -xf $sherpaArc -C $sherpaDir
+if ($LASTEXITCODE -ne 0) { throw "tar extraction failed: $sherpaArc" }
 $binDir = Join-Path $sherpaDir "sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-no-tts\bin"
 Copy-Item (Join-Path $binDir "sherpa-onnx-offline-speaker-diarization.exe") $exeTarget -Force
 Copy-Item (Join-Path $binDir "onnxruntime.dll") $dest -Force
@@ -55,6 +63,7 @@ $segDir = Join-Path $tmp "pyannote-seg"
 if (Test-Path $segDir) { Remove-Item -Recurse -Force $segDir }
 New-Item -ItemType Directory -Force -Path $segDir | Out-Null
 & tar.exe -xf $segArc -C $segDir
+if ($LASTEXITCODE -ne 0) { throw "tar extraction failed: $segArc" }
 Copy-Item (Join-Path $segDir "sherpa-onnx-pyannote-segmentation-3-0\model.onnx") $segTarget -Force
 
 # 3D-Speaker embedding model.

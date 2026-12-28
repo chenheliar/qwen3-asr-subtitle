@@ -34,6 +34,7 @@ jobs:
         run: ./scripts/fetch-llama.ps1
 
       - name: Fetch bundled sherpa-onnx (speaker diarization)
+        timeout-minutes: 15
         shell: pwsh
         run: ./scripts/fetch-sherpa.ps1
 
