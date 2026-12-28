@@ -33,6 +33,15 @@ function Get-PinnedFile([string]$Url, [string]$OutFile, [string]$Sha256) {
     }
 }
 
+function Expand-TarBz2([string]$Archive, [string]$DestDir) {
+    # Windows' bundled tar.exe (bsdtar) can hang forever on bzip2 archives
+    # on CI runners (actions/virtual-environments#282); extract with
+    # Python's stdlib instead.
+    Write-Host "Extracting $Archive ..."
+    & python -c "import sys,tarfile; tarfile.open(sys.argv[1],'r:bz2').extractall(sys.argv[2])" $Archive $DestDir
+    if ($LASTEXITCODE -ne 0) { throw "tar.bz2 extraction failed: $Archive" }
+}
+
 $tmp = Join-Path $env:TEMP "qwen3-asr-sherpa"
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
@@ -42,8 +51,7 @@ Get-PinnedFile "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/s
 $sherpaDir = Join-Path $tmp "sherpa-win"
 if (Test-Path $sherpaDir) { Remove-Item -Recurse -Force $sherpaDir }
 New-Item -ItemType Directory -Force -Path $sherpaDir | Out-Null
-& tar.exe -xf $sherpaArc -C $sherpaDir
-if ($LASTEXITCODE -ne 0) { throw "tar extraction failed: $sherpaArc" }
+Expand-TarBz2 $sherpaArc $sherpaDir
 $binDir = Join-Path $sherpaDir "sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-no-tts\bin"
 Copy-Item (Join-Path $binDir "sherpa-onnx-offline-speaker-diarization.exe") $exeTarget -Force
 Copy-Item (Join-Path $binDir "onnxruntime.dll") $dest -Force
@@ -62,8 +70,7 @@ Get-PinnedFile "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-
 $segDir = Join-Path $tmp "pyannote-seg"
 if (Test-Path $segDir) { Remove-Item -Recurse -Force $segDir }
 New-Item -ItemType Directory -Force -Path $segDir | Out-Null
-& tar.exe -xf $segArc -C $segDir
-if ($LASTEXITCODE -ne 0) { throw "tar extraction failed: $segArc" }
+Expand-TarBz2 $segArc $segDir
 Copy-Item (Join-Path $segDir "sherpa-onnx-pyannote-segmentation-3-0\model.onnx") $segTarget -Force
 
 # 3D-Speaker embedding model.
