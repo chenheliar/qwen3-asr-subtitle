@@ -10,6 +10,7 @@
 
 use crate::subtitle::Cue;
 use serde::{Deserialize, Serialize};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -711,14 +712,53 @@ fn normalize_batch(lines: &[String], mut batch: Vec<String>) -> Vec<String> {
     batch
 }
 
+/// Completed translation batches for one file. `signature` covers the inputs
+/// that affect the translated text, so changing the target language, model,
+/// prompt or cue lines starts over instead of mixing results.
+#[derive(Default)]
+pub struct TranslationCheckpoint {
+    signature: Option<u64>,
+    batches: Vec<Option<Vec<String>>>,
+}
+
+impl TranslationCheckpoint {
+    pub fn completed_cues(&self) -> usize {
+        self.batches.iter().flatten().map(|lines| lines.len()).sum()
+    }
+
+    fn prepare(&mut self, signature: u64, batch_count: usize) {
+        if self.signature != Some(signature) || self.batches.len() != batch_count {
+            self.signature = Some(signature);
+            self.batches = vec![None; batch_count];
+        }
+    }
+}
+
+fn translation_signature(settings: &TranslationSettings, cues: &[Cue]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    settings.provider.hash(&mut hasher);
+    settings.model.hash(&mut hasher);
+    settings.base_url.hash(&mut hasher);
+    settings.target_language.hash(&mut hasher);
+    settings.prompt.hash(&mut hasher);
+    settings.glossary.hash(&mut hasher);
+    cues.len().hash(&mut hasher);
+    for cue in cues {
+        cue.text.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Translate all cues, preserving timestamps. `on_progress(done, total)`
-/// is called after each batch. Up to `settings.concurrency` batches are
-/// sent at once; results and progress still follow the original order.
+/// is called after each batch (and once up front when resuming from a
+/// checkpoint). Up to `settings.concurrency` batches are sent at once;
+/// results and progress still follow the original order.
 pub fn translate_cues<F: FnMut(usize, usize)>(
     settings: &TranslationSettings,
     api_key: &str,
     cues: &[Cue],
     cancel: &AtomicBool,
+    checkpoint: &mut TranslationCheckpoint,
     mut on_progress: F,
 ) -> Result<Vec<String>, String> {
     let system_prompt = prompt_with_glossary(&settings.prompt, &settings.target_language, &settings.glossary);
@@ -729,17 +769,27 @@ pub fn translate_cues<F: FnMut(usize, usize)>(
     if batches.is_empty() {
         return Ok(Vec::new());
     }
+    checkpoint.prepare(translation_signature(settings, cues), batches.len());
+    let cached_cues = checkpoint.completed_cues();
+    if cached_cues > 0 {
+        on_progress(cached_cues, cues.len());
+    }
     let concurrency = settings
         .concurrency
         .clamp(1, MAX_TRANSLATION_CONCURRENCY)
         .min(batches.len());
     if concurrency == 1 {
         let mut translated: Vec<String> = Vec::with_capacity(cues.len());
-        for (start, end) in &batches {
+        let mut done_cues = cached_cues;
+        for (index, &(start, end)) in batches.iter().enumerate() {
+            if let Some(batch) = &checkpoint.batches[index] {
+                translated.extend(batch.iter().cloned());
+                continue;
+            }
             if cancel.load(Ordering::SeqCst) {
                 return Err("已取消".to_string());
             }
-            let lines: Vec<String> = cues[*start..*end]
+            let lines: Vec<String> = cues[start..end]
                 .iter()
                 .map(|c| c.text.replace('\n', " "))
                 .collect();
@@ -747,8 +797,10 @@ pub fn translate_cues<F: FnMut(usize, usize)>(
                 settings, &client, &url, api_key, &system_prompt, &lines, 0, cancel, &session_id,
             )?;
             let batch = normalize_batch(&lines, batch);
+            done_cues += batch.len();
+            checkpoint.batches[index] = Some(batch.clone());
             translated.extend(batch);
-            on_progress(translated.len(), cues.len());
+            on_progress(done_cues, cues.len());
         }
         return Ok(translated);
     }
@@ -756,14 +808,21 @@ pub fn translate_cues<F: FnMut(usize, usize)>(
         return Err("已取消".to_string());
     }
 
+    let pending: Vec<usize> = checkpoint
+        .batches
+        .iter()
+        .enumerate()
+        .filter_map(|(index, batch)| batch.is_none().then_some(index))
+        .collect();
     let stop = AtomicBool::new(false);
-    let next_batch = std::sync::Mutex::new(0usize);
+    let next_pending = std::sync::Mutex::new(0usize);
     let (tx, rx) = mpsc::channel::<(usize, Result<Vec<String>, String>)>();
     let (results, first_error) = std::thread::scope(|scope| {
         for _ in 0..concurrency {
             let tx = tx.clone();
             let stop = &stop;
-            let next_batch = &next_batch;
+            let next_pending = &next_pending;
+            let pending = &pending;
             let client = &client;
             let url = url.as_str();
             let system_prompt = system_prompt.as_str();
@@ -774,11 +833,11 @@ pub fn translate_cues<F: FnMut(usize, usize)>(
                     break;
                 }
                 let index = {
-                    let mut next = next_batch.lock().unwrap();
-                    if *next >= batches.len() {
+                    let mut next = next_pending.lock().unwrap();
+                    if *next >= pending.len() {
                         break;
                     }
-                    let i = *next;
+                    let i = pending[*next];
                     *next += 1;
                     i
                 };
@@ -798,9 +857,9 @@ pub fn translate_cues<F: FnMut(usize, usize)>(
             });
         }
         drop(tx);
-        let mut results: Vec<Option<Vec<String>>> = vec![None; batches.len()];
+        let mut results: Vec<Option<Vec<String>>> = checkpoint.batches.clone();
         let mut first_error: Option<String> = None;
-        let mut done_cues = 0usize;
+        let mut done_cues = cached_cues;
         loop {
             if cancel.load(Ordering::SeqCst) {
                 stop.store(true, Ordering::SeqCst);
@@ -827,6 +886,7 @@ pub fn translate_cues<F: FnMut(usize, usize)>(
         }
         (results, first_error)
     });
+    checkpoint.batches = results;
     if let Some(err) = first_error {
         return Err(err);
     }
@@ -834,11 +894,11 @@ pub fn translate_cues<F: FnMut(usize, usize)>(
         return Err("已取消".to_string());
     }
     let mut translated: Vec<String> = Vec::with_capacity(cues.len());
-    for (index, slot) in results.into_iter().enumerate() {
+    for (index, slot) in checkpoint.batches.iter().enumerate() {
         let Some(batch) = slot else {
             return Err(format!("翻译批次 {} 未完成", index + 1));
         };
-        translated.extend(batch);
+        translated.extend(batch.iter().cloned());
     }
     Ok(translated)
 }
@@ -1003,7 +1063,15 @@ mod tests {
         let cues = vec![cue("你好"), cue("世界")];
         let cancel = AtomicBool::new(false);
         let translated =
-            translate_cues(&settings, "test-key", &cues, &cancel, |_, _| {}).unwrap();
+            translate_cues(
+                &settings,
+                "test-key",
+                &cues,
+                &cancel,
+                &mut TranslationCheckpoint::default(),
+                |_, _| {},
+            )
+            .unwrap();
         assert_eq!(translated, vec!["Hello", "World"]);
         server.join().unwrap();
     }
@@ -1093,7 +1161,15 @@ mod tests {
         };
         let cancel = AtomicBool::new(true);
         let cues = vec![cue("hello")];
-        let err = translate_cues(&settings, "key", &cues, &cancel, |_, _| {}).unwrap_err();
+        let err = translate_cues(
+            &settings,
+            "key",
+            &cues,
+            &cancel,
+            &mut TranslationCheckpoint::default(),
+            |_, _| {},
+        )
+        .unwrap_err();
         assert_eq!(err, "已取消");
     }
 
@@ -1189,9 +1265,16 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let progress = std::sync::Mutex::new(Vec::new());
         let started = Instant::now();
-        let translated = translate_cues(&settings, "test-key", &cues, &cancel, |done, total| {
-            progress.lock().unwrap().push((done, total));
-        })
+        let translated = translate_cues(
+            &settings,
+            "test-key",
+            &cues,
+            &cancel,
+            &mut TranslationCheckpoint::default(),
+            |done, total| {
+                progress.lock().unwrap().push((done, total));
+            },
+        )
         .unwrap();
         let elapsed = started.elapsed();
         server.join().unwrap();
@@ -1306,5 +1389,241 @@ mod tests {
         let out = test_translation(&settings, "test-key").unwrap();
         server.join().unwrap();
         assert_eq!(out, "你好");
+    }
+
+    /// Read one HTTP/1.1 request (headers + Content-Length body).
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_length = 0usize;
+        loop {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                    for line in headers.lines() {
+                        if let Some(v) = line.strip_prefix("content-length:") {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            if let Some(start) = header_end {
+                if buf.len() >= start + content_length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn request_lines(request: &str) -> Vec<String> {
+        let body_start = request.find("\r\n\r\n").unwrap() + 4;
+        let value: serde_json::Value = serde_json::from_str(&request[body_start..]).unwrap();
+        serde_json::from_str(value["messages"][1]["content"].as_str().unwrap()).unwrap()
+    }
+
+    fn write_translation_response(stream: &mut std::net::TcpStream, lines: &[String], fail: bool) {
+        use std::io::Write;
+        let response = if fail {
+            let body = "upstream failed";
+            format!(
+                "HTTP/1.1 502 Bad Gateway\r\ncontent-type: text/plain\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        } else {
+            let translations: Vec<String> = lines.iter().map(|s| format!("译:{s}")).collect();
+            let content = serde_json::json!({ "translations": translations }).to_string();
+            let body =
+                serde_json::json!({ "choices": [{ "message": { "content": content } }] }).to_string();
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        };
+        stream.write_all(response.as_bytes()).unwrap();
+    }
+
+    fn accept_within(
+        listener: &std::net::TcpListener,
+        timeout: std::time::Duration,
+    ) -> std::net::TcpStream {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .unwrap();
+                    return stream;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        panic!("timed out waiting for translation request");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn checkpoint_resets_when_signature_changes() {
+        let mut checkpoint = TranslationCheckpoint::default();
+        checkpoint.prepare(7, 2);
+        checkpoint.batches[0] = Some(vec!["你好".to_string()]);
+        assert_eq!(checkpoint.completed_cues(), 1);
+        checkpoint.prepare(7, 2);
+        assert_eq!(checkpoint.completed_cues(), 1);
+        checkpoint.prepare(8, 2);
+        assert_eq!(checkpoint.completed_cues(), 0);
+        assert!(checkpoint.batches.iter().all(|batch| batch.is_none()));
+    }
+
+    #[test]
+    fn translation_resumes_after_failed_batch() {
+        use std::sync::atomic::AtomicUsize;
+
+        let cues: Vec<Cue> = (0..81).map(|i| cue(&format!("line {i}"))).collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let request_count = requests.clone();
+        let server = std::thread::spawn(move || {
+            // 1st request (batch 0) succeeds; 2nd (batch 1) fails; 3rd resumes batch 1.
+            for attempt in 0..3 {
+                let mut stream = accept_within(&listener, std::time::Duration::from_secs(5));
+                let request = read_http_request(&mut stream);
+                let lines = request_lines(&request);
+                assert_eq!(
+                    lines.len(),
+                    if attempt == 0 { 80 } else { 1 },
+                    "attempt {attempt}"
+                );
+                request_count.fetch_add(1, Ordering::SeqCst);
+                write_translation_response(&mut stream, &lines, attempt == 1);
+            }
+        });
+        let settings = TranslationSettings {
+            provider: "custom".to_string(),
+            model: "mock-model".to_string(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            target_language: "英语".to_string(),
+            concurrency: 1,
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut checkpoint = TranslationCheckpoint::default();
+        let err = translate_cues(&settings, "key", &cues, &cancel, &mut checkpoint, |_, _| {})
+            .unwrap_err();
+        assert!(err.contains("HTTP 502"), "{err}");
+        assert_eq!(checkpoint.completed_cues(), 80);
+
+        let mut progress = Vec::new();
+        let translated =
+            translate_cues(&settings, "key", &cues, &cancel, &mut checkpoint, |done, total| {
+                progress.push((done, total));
+            })
+            .unwrap();
+        assert_eq!(progress.first(), Some(&(80, 81)));
+        assert_eq!(translated.len(), 81);
+        assert_eq!(translated[0], "译:line 0");
+        assert_eq!(translated[80], "译:line 80");
+        server.join().unwrap();
+        let cached =
+            translate_cues(&settings, "key", &cues, &cancel, &mut checkpoint, |_, _| {})
+                .unwrap();
+        assert_eq!(cached, translated);
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn translation_resumes_remaining_batches_concurrently() {
+        use std::sync::Arc;
+
+        let cues: Vec<Cue> = (0..320).map(|i| cue(&format!("line {i}"))).collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let counts = Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::<String, usize>::new(),
+        ));
+        let counts_server = counts.clone();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !stop_server.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let request = read_http_request(&mut stream);
+                let lines = request_lines(&request);
+                let marker = lines[0].clone();
+                let attempt = {
+                    let mut counts = counts_server.lock().unwrap();
+                    let entry = counts.entry(marker.clone()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                // The last batch (line 240) fails once; the rest succeed.
+                let fail = marker == "line 240" && attempt == 1;
+                write_translation_response(&mut stream, &lines, fail);
+            }
+        });
+        let settings = TranslationSettings {
+            provider: "custom".to_string(),
+            model: "mock-model".to_string(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            target_language: "英语".to_string(),
+            concurrency: 2,
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut checkpoint = TranslationCheckpoint::default();
+        let err = translate_cues(&settings, "key", &cues, &cancel, &mut checkpoint, |_, _| {})
+            .unwrap_err();
+        assert!(err.contains("HTTP 502"), "{err}");
+        assert_eq!(checkpoint.completed_cues(), 240);
+
+        let translated =
+            translate_cues(&settings, "key", &cues, &cancel, &mut checkpoint, |_, _| {})
+                .unwrap();
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        assert_eq!(translated.len(), 320);
+        assert_eq!(translated[0], "译:line 0");
+        assert_eq!(translated[319], "译:line 319");
+        let cached =
+            translate_cues(&settings, "key", &cues, &cancel, &mut checkpoint, |_, _| {})
+                .unwrap();
+        assert_eq!(cached, translated);
+        let counts = counts.lock().unwrap();
+        assert_eq!(counts.len(), 4);
+        for (marker, count) in counts.iter() {
+            let expected = if marker == "line 240" { 2 } else { 1 };
+            assert_eq!(*count, expected, "{marker}");
+        }
     }
 }

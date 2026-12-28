@@ -1353,7 +1353,11 @@ function retryItem(item) {
   }
   if (item.feature === "f2") {
     item.f2Recognized = null;
-    discardF2Pending(item.path);
+    // Translation failures keep the recognition result so retry goes
+    // straight back to translating.
+    if (!item.snapshot || item.snapshot.kind !== "f2_translate") {
+      discardF2Pending(item.path);
+    }
   }
   resetItemTiming(item);
   item.status = "queued";
@@ -1458,8 +1462,11 @@ function enqueueItem(item, snapshot) {
   const baseParams = { ...job.params };
   delete baseParams.jobId;
   item.snapshot = { kind: job.kind, command: job.command, params: baseParams };
+  if (job.kind === "f2_recognize") {
+    item.f2RecognizeSnapshot = item.snapshot;
+    item.f2Recognized = null;
+  }
   job.params = baseParams;
-  if (job.kind === "f2_recognize") item.f2Recognized = null;
   item.status = "queued";
   state.jobQueue.push(job);
   refreshRunDots();
@@ -1486,6 +1493,8 @@ function enqueueF2Translate(item) {
     command: "start_f2_translate",
     params,
   };
+  // Retrying after a translation error re-enters stage 2 directly.
+  item.snapshot = { kind: "f2_translate", command: "start_f2_translate", params };
   item.f2Recognized = null;
   item.status = "queued";
   item.li.classList.remove("running");
@@ -1637,7 +1646,6 @@ function startJob(job) {
   invoke(job.command, { ...job.params, jobId: job.id }).catch((err) => {
     state.runningJobs.delete(job.id);
     job.item.runningJobId = null;
-    if (job.kind === "f2_translate") discardF2Pending(job.item.path);
     if (!job.item.removed) {
       job.item.status = "error";
       job.item.finishedAt = Date.now();
@@ -1678,7 +1686,6 @@ function cancelAllFeature(feature) {
   for (const job of state.jobQueue) {
     if (job.feature === feature && !job.item.removed) {
       const item = job.item;
-      if (job.kind === "f2_translate") discardF2Pending(item.path);
       item.status = "cancelled";
       item.badge.textContent = "已取消";
       item.li.classList.remove("waiting", "running");
@@ -2066,6 +2073,9 @@ function handleTranscriptionEvent(data) {
   }
 
   if (data.type === "file_error") {
+    if (job.kind === "f2_translate" && data.code === "recognition_lost") {
+      item.snapshot = item.f2RecognizeSnapshot || null;
+    }
     if (!item.removed) {
       item.status = "error";
       item.li.classList.remove("running");

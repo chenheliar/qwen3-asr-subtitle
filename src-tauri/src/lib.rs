@@ -24,6 +24,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 type SegmentFn =
     Arc<dyn Fn(&[f32], Option<&str>) -> Result<(String, String), String> + Send + Sync>;
 
+#[derive(Clone)]
 struct RecognizedF2 {
     cues: Vec<subtitle::Cue>,
     speakers: Vec<Option<String>>,
@@ -37,6 +38,10 @@ struct AppState {
     /// Recognition output waiting for the f2 translation stage, keyed by
     /// the source media path.
     f2_recognized: Mutex<std::collections::HashMap<String, RecognizedF2>>,
+    /// Completed translation batches per file, so a failed job resumes from
+    /// the batches that already succeeded.
+    translate_checkpoints:
+        Mutex<std::collections::HashMap<String, translate::TranslationCheckpoint>>,
     /// "unconfigured" | "loading" | "resident" | "error:<message>"
     model_status: Mutex<String>,
     /// Bumped whenever the model changes so a stale warmup thread
@@ -1354,6 +1359,32 @@ fn start_f2_recognize(
     Ok(())
 }
 
+fn take_translate_checkpoint(
+    state: &AppState,
+    file: &str,
+) -> translate::TranslationCheckpoint {
+    state
+        .translate_checkpoints
+        .lock()
+        .unwrap()
+        .remove(file)
+        .unwrap_or_default()
+}
+
+fn save_translate_checkpoint(
+    state: &AppState,
+    file: &str,
+    checkpoint: translate::TranslationCheckpoint,
+) {
+    if checkpoint.completed_cues() > 0 {
+        state
+            .translate_checkpoints
+            .lock()
+            .unwrap()
+            .insert(file.to_string(), checkpoint);
+    }
+}
+
 /// Stage 2 of "视频生成翻译字幕": translate the recognised cues and write
 /// the final bilingual/translated subtitle as the same-name main file.
 #[tauri::command]
@@ -1418,9 +1449,10 @@ fn start_f2_translate(
             }
             let _ = app_handle.emit("transcription-event", payload);
         };
-        let Some(recognized) = state.f2_recognized.lock().unwrap().remove(&file) else {
+        let Some(recognized) = state.f2_recognized.lock().unwrap().get(&file).cloned() else {
             emit(serde_json::json!({
                 "type": "file_error", "file": &file,
+                "code": "recognition_lost",
                 "message": "识别结果已失效，请重试。",
             }));
             emit(serde_json::json!({
@@ -1433,6 +1465,7 @@ fn start_f2_translate(
             speakers,
             detected_language,
         } = recognized;
+        let mut checkpoint = take_translate_checkpoint(&state, &file);
         let app_for_progress = app_handle.clone();
         let file_for_progress = file.clone();
         let job_id_progress = job_id_event.clone();
@@ -1442,6 +1475,7 @@ fn start_f2_translate(
             &api_key,
             &cues,
             &cancel,
+            &mut checkpoint,
             move |done, total| {
                 let percent = 2 + (97 * done / total.max(1)) as u32;
                 let _ = app_for_progress.emit(
@@ -1473,6 +1507,7 @@ fn start_f2_translate(
                 label_cues(&mut final_cues, &speakers);
                 match write_subtitle(&main_output, &final_cues, &format, overwrite) {
                     Ok(output) => {
+                        state.f2_recognized.lock().unwrap().remove(&file);
                         emit(serde_json::json!({
                             "type": "file_done",
                             "file": &file,
@@ -1488,6 +1523,7 @@ fn start_f2_translate(
                         }));
                     }
                     Err(message) => {
+                        save_translate_checkpoint(&state, &file, checkpoint);
                         emit(serde_json::json!({
                             "type": "file_error", "file": &file,
                             "message": message,
@@ -1499,19 +1535,27 @@ fn start_f2_translate(
                 }
             }
             Err(message) if message == "已取消" => {
+                save_translate_checkpoint(&state, &file, checkpoint);
                 emit(serde_json::json!({ "type": "cancelled" }));
                 emit(serde_json::json!({
                     "type": "done", "succeeded": 0, "failed": 0,
                 }));
             }
             Err(message) => {
+                let done_cues = checkpoint.completed_cues();
+                let note = if done_cues > 0 {
+                    format!("（已完成 {done_cues}/{} 条，重试将从断点继续）", cues.len())
+                } else {
+                    String::new()
+                };
+                save_translate_checkpoint(&state, &file, checkpoint);
                 let mut original_cues = cues.clone();
                 label_cues(&mut original_cues, &speakers);
                 let _ = write_subtitle(&main_output, &original_cues, &format, overwrite);
                 emit(serde_json::json!({
                     "type": "file_error",
                     "file": &file,
-                    "message": format!("翻译失败，已先生成原文字幕：{message}"),
+                    "message": format!("翻译失败{note}，已先生成原文字幕：{message}"),
                 }));
                 emit(serde_json::json!({
                     "type": "done", "succeeded": 0, "failed": 1,
@@ -1525,6 +1569,7 @@ fn start_f2_translate(
 #[tauri::command]
 fn discard_f2_recognition(state: State<'_, AppState>, file: String) {
     state.f2_recognized.lock().unwrap().remove(&file);
+    state.translate_checkpoints.lock().unwrap().remove(&file);
 }
 
 /// Translate existing subtitle files (.srt / .vtt / .ass).
@@ -1582,6 +1627,7 @@ fn start_subtitle_translation(
     let job_id_event = job_id.clone();
     let app_handle = app.clone();
     std::thread::spawn(move || {
+        let state = app_handle.state::<AppState>();
         let _job = JobGuard {
             app: app_handle.clone(),
             job_id: job_id_event.clone(),
@@ -1653,6 +1699,7 @@ fn start_subtitle_translation(
                 "type": "progress", "file": file, "percent": 5,
                 "message": format!("翻译成{}中：0/{} 条", translation.target_language, cues.len()),
             }));
+            let mut checkpoint = take_translate_checkpoint(&state, file);
             let app_for_progress = app_handle.clone();
             let file_for_progress = file.clone();
             let job_id_progress = job_id_event.clone();
@@ -1662,6 +1709,7 @@ fn start_subtitle_translation(
                 &api_key,
                 &cues,
                 &cancel,
+                &mut checkpoint,
                 move |done, total| {
                     let percent = 5 + (94 * done / total.max(1)) as u32;
                     let _ = app_for_progress.emit(
@@ -1716,6 +1764,7 @@ fn start_subtitle_translation(
                             }));
                         }
                         Err(message) => {
+                            save_translate_checkpoint(&state, file, checkpoint);
                             failed += 1;
                             emit(serde_json::json!({
                                 "type": "file_error", "file": file,
@@ -1725,14 +1774,22 @@ fn start_subtitle_translation(
                     }
                 }
                 Err(message) if message == "已取消" => {
+                    save_translate_checkpoint(&state, file, checkpoint);
                     cancelled = true;
                     break;
                 }
                 Err(message) => {
+                    let done_cues = checkpoint.completed_cues();
+                    let note = if done_cues > 0 {
+                        format!("（已完成 {done_cues}/{} 条，重试将从断点继续）", cues.len())
+                    } else {
+                        String::new()
+                    };
+                    save_translate_checkpoint(&state, file, checkpoint);
                     failed += 1;
                     emit(serde_json::json!({
                         "type": "file_error", "file": file,
-                        "message": format!("翻译失败：{message}"),
+                        "message": format!("翻译失败{note}：{message}"),
                     }));
                 }
             }
