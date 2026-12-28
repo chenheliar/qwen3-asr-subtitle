@@ -42,16 +42,21 @@ jobs:
         shell: pwsh
         run: |
           python scripts/generate-icon.py
-          cargo install tauri-cli --version "^2" --locked
-          cargo tauri icon src-tauri/icons/icon.png
+          npx --yes "@tauri-apps/cli@^2" icon src-tauri/icons/icon.png
+
+      - name: Check frontend script
+        shell: pwsh
+        run: |
+          node --check src/main.js
+          node scripts/check-frontend.mjs
 
       - name: Run unit tests
         working-directory: src-tauri
         run: cargo test --lib
 
-
       - name: Build NSIS installer
-        run: cargo tauri build --bundles nsis
+        shell: pwsh
+        run: npx --yes "@tauri-apps/cli@^2" build --bundles nsis
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4

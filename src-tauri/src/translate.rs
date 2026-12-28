@@ -30,6 +30,8 @@ const MAX_BATCH_CUES: usize = 80;
 const MAX_BATCH_CHARS: usize = 12000;
 /// Retries for transport-level send failures (backoff 0.5s + 1s).
 const MAX_SEND_RETRIES: u32 = 2;
+/// Retries for HTTP 429/5xx responses (backoff 0.5s + 1s, or Retry-After).
+const MAX_HTTP_RETRIES: u32 = 2;
 
 /// A fresh stable session id for one translation job (all batches of a file
 /// share it); OpenCode Go requires the x-opencode-session header.
@@ -488,6 +490,19 @@ fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     out
 }
 
+/// Parse a Retry-After header (seconds) into milliseconds.
+fn retry_after_ms(response: &reqwest::blocking::Response) -> Option<u64> {
+    response
+        .headers()
+        .get("retry-after")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|secs| secs.saturating_mul(1000))
+}
+
 fn call_provider_http(
     settings: &TranslationSettings,
     client: &reqwest::blocking::Client,
@@ -540,45 +555,54 @@ fn call_provider_http(
         req.send()
     };
     let mut attempt = 0u32;
-    let response = loop {
-        match send_once() {
-            Ok(response) => break response,
+    let mut http_attempt = 0u32;
+    loop {
+        let response = match send_once() {
+            Ok(response) => response,
             Err(e) if attempt < MAX_SEND_RETRIES && is_retryable_send_error(&e) => {
                 attempt += 1;
                 // shortcut: 退避休眠不检查取消，取消后后台线程最多多活约 1.5 秒
                 std::thread::sleep(Duration::from_millis(500 * u64::from(attempt)));
+                continue;
             }
             Err(e) => {
                 return Err(format!("翻译请求失败（网络问题？）：{}", error_chain(&e)));
             }
+        };
+        let status = response.status();
+        if (status.as_u16() == 429 || status.is_server_error()) && http_attempt < MAX_HTTP_RETRIES {
+            let backoff = 500u64.saturating_mul(1u64 << http_attempt);
+            let wait = retry_after_ms(&response).unwrap_or(backoff).min(15_000);
+            http_attempt += 1;
+            // shortcut: 退避休眠不检查取消，取消后后台线程最多多活约 15 秒
+            std::thread::sleep(Duration::from_millis(wait));
+            continue;
         }
-    };
+        let text = response
+            .text()
+            .map_err(|e| format!("读取翻译响应失败：{e}"))?;
+        if !status.is_success() {
+            let hint: String = text.chars().take(300).collect();
+            return Err(format!(
+                "翻译服务返回错误（HTTP {}）：{}",
+                status.as_u16(),
+                hint.trim()
+            ));
+        }
 
-    let status = response.status();
-    let text = response
-        .text()
-        .map_err(|e| format!("读取翻译响应失败：{e}"))?;
-    if !status.is_success() {
-        let hint: String = text.chars().take(300).collect();
-        return Err(format!(
-            "翻译服务返回错误（HTTP {}）：{}",
-            status.as_u16(),
-            hint.trim()
-        ));
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("翻译响应不是 JSON：{e}"))?;
+        let content = if settings.provider == "gemini" {
+            value["candidates"][0]["content"]["parts"][0]["text"]
+                .as_str()
+                .map(|s| s.to_string())
+        } else {
+            value["choices"][0]["message"]["content"]
+                .as_str()
+                .map(|s| s.to_string())
+        };
+        return content.ok_or_else(|| "翻译响应里没有文本内容，可能是模型名不对或被内容策略拦截。".to_string());
     }
-
-    let value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("翻译响应不是 JSON：{e}"))?;
-    let content = if settings.provider == "gemini" {
-        value["candidates"][0]["content"]["parts"][0]["text"]
-            .as_str()
-            .map(|s| s.to_string())
-    } else {
-        value["choices"][0]["message"]["content"]
-            .as_str()
-            .map(|s| s.to_string())
-    };
-    content.ok_or_else(|| "翻译响应里没有文本内容，可能是模型名不对或被内容策略拦截。".to_string())
 }
 
 /// Parse a model reply into exactly `expected` translation lines.
@@ -715,7 +739,7 @@ fn normalize_batch(lines: &[String], mut batch: Vec<String>) -> Vec<String> {
 /// Completed translation batches for one file. `signature` covers the inputs
 /// that affect the translated text, so changing the target language, model,
 /// prompt or cue lines starts over instead of mixing results.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct TranslationCheckpoint {
     signature: Option<u64>,
     batches: Vec<Option<Vec<String>>>,
@@ -1391,6 +1415,49 @@ mod tests {
         assert_eq!(out, "你好");
     }
 
+    #[test]
+    fn http_429_and_5xx_are_retried() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let server_attempts = attempts.clone();
+        let server = std::thread::spawn(move || {
+            for attempt in 0..3 {
+                let mut stream = accept_within(&listener, std::time::Duration::from_secs(5));
+                let _ = read_http_request(&mut stream);
+                server_attempts.fetch_add(1, Ordering::SeqCst);
+                let response = match attempt {
+                    0 => "HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\ncontent-type: text/plain\r\nconnection: close\r\ncontent-length: 4\r\n\r\nslow".to_string(),
+                    1 => "HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain\r\nconnection: close\r\ncontent-length: 4\r\n\r\ndown".to_string(),
+                    _ => {
+                        let body = serde_json::json!({
+                            "choices": [{ "message": { "content": serde_json::json!({ "translations": ["你好"] }).to_string() } }]
+                        }).to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
+                            body.len(), body
+                        )
+                    }
+                };
+                use std::io::Write;
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let settings = TranslationSettings {
+            provider: "custom".to_string(),
+            model: "mock-model".to_string(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            ..Default::default()
+        };
+        let out = test_translation(&settings, "test-key").unwrap();
+        server.join().unwrap();
+        assert_eq!(out, "你好");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
     /// Read one HTTP/1.1 request (headers + Content-Length body).
     fn read_http_request(stream: &mut std::net::TcpStream) -> String {
         use std::io::Read;
@@ -1435,7 +1502,7 @@ mod tests {
         let response = if fail {
             let body = "upstream failed";
             format!(
-                "HTTP/1.1 502 Bad Gateway\r\ncontent-type: text/plain\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
                 body.len(),
                 body
             )
@@ -1476,6 +1543,20 @@ mod tests {
                 Err(e) => panic!("accept failed: {e}"),
             }
         }
+    }
+
+    #[test]
+    fn checkpoint_roundtrips_through_json() {
+        let mut checkpoint = TranslationCheckpoint::default();
+        checkpoint.prepare(42, 2);
+        checkpoint.batches[0] = Some(vec!["a".to_string(), "b".to_string()]);
+        let text = serde_json::to_string(&checkpoint).unwrap();
+        let mut back: TranslationCheckpoint = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.completed_cues(), 2);
+        back.prepare(42, 2);
+        assert_eq!(back.completed_cues(), 2);
+        back.prepare(43, 2);
+        assert_eq!(back.completed_cues(), 0);
     }
 
     #[test]
@@ -1528,7 +1609,7 @@ mod tests {
         let mut checkpoint = TranslationCheckpoint::default();
         let err = translate_cues(&settings, "key", &cues, &cancel, &mut checkpoint, |_, _| {})
             .unwrap_err();
-        assert!(err.contains("HTTP 502"), "{err}");
+        assert!(err.contains("HTTP 400"), "{err}");
         assert_eq!(checkpoint.completed_cues(), 80);
 
         let mut progress = Vec::new();
@@ -1604,7 +1685,7 @@ mod tests {
         let mut checkpoint = TranslationCheckpoint::default();
         let err = translate_cues(&settings, "key", &cues, &cancel, &mut checkpoint, |_, _| {})
             .unwrap_err();
-        assert!(err.contains("HTTP 502"), "{err}");
+        assert!(err.contains("HTTP 400"), "{err}");
         assert_eq!(checkpoint.completed_cues(), 240);
 
         let translated =

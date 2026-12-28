@@ -159,6 +159,9 @@
                 <button class="cmd-btn" id="cancel-f1" type="button" disabled>
                   <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg><span>全部取消</span>
                 </button>
+                <button class="cmd-btn" id="retry-failed-f1" type="button" disabled>
+                  <svg class="icon" aria-hidden="true"><use href="#i-retry"></use></svg><span>重试失败项</span>
+                </button>
                 <button class="cmd-btn" id="clear-f1" type="button">
                   <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg><span>清空列表</span>
                 </button>
@@ -247,6 +250,9 @@
                 <button class="cmd-btn" id="cancel-f2" type="button" disabled>
                   <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg><span>全部取消</span>
                 </button>
+                <button class="cmd-btn" id="retry-failed-f2" type="button" disabled>
+                  <svg class="icon" aria-hidden="true"><use href="#i-retry"></use></svg><span>重试失败项</span>
+                </button>
                 <button class="cmd-btn" id="clear-f2" type="button">
                   <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg><span>清空列表</span>
                 </button>
@@ -310,6 +316,9 @@
               <div class="command-bar">
                 <button class="cmd-btn" id="cancel-f3" type="button" disabled>
                   <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg><span>全部取消</span>
+                </button>
+                <button class="cmd-btn" id="retry-failed-f3" type="button" disabled>
+                  <svg class="icon" aria-hidden="true"><use href="#i-retry"></use></svg><span>重试失败项</span>
                 </button>
                 <button class="cmd-btn" id="clear-f3" type="button">
                   <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg><span>清空列表</span>
@@ -405,6 +414,9 @@
                 <button class="cmd-btn" id="cancel-f4" type="button" disabled>
                   <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg><span>全部取消</span>
                 </button>
+                <button class="cmd-btn" id="retry-failed-f4" type="button" disabled>
+                  <svg class="icon" aria-hidden="true"><use href="#i-retry"></use></svg><span>重试失败项</span>
+                </button>
                 <button class="cmd-btn" id="clear-f4" type="button">
                   <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg><span>清空列表</span>
                 </button>
@@ -445,7 +457,7 @@
               <span class="notice-icon"><svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg></span>
               <div class="notice-body">
                 <strong>未检测到可用的 NVIDIA 显卡或驱动</strong>
-                <p>GGUF 模型使用 CUDA 推理，需要 NVIDIA 显卡和支持 CUDA 13 的驱动；不会回退到 CPU 或 Vulkan。请安装或更新显卡驱动后重新打开应用。</p>
+                <p>识别会优先使用 NVIDIA CUDA 推理；没有可用 CUDA 时会自动回退到 CPU，速度会明显变慢。建议安装支持 CUDA 的 NVIDIA 驱动。</p>
                 <div class="notice-actions">
                   <button class="btn btn-primary" id="open-nvidia-driver" type="button">打开 NVIDIA 驱动下载页</button>
                 </div>
@@ -473,6 +485,11 @@
               <div class="field">
                 <span class="field-label">显卡</span>
                 <span class="field-value" id="settings-gpu">检测中…</span>
+              </div>
+              <div class="field">
+                <span class="field-label">显存管理</span>
+                <button class="btn" id="release-model-button" type="button">立即释放模型显存</button>
+                <span class="field-hint">释放后不再占用显存，下次开始任务时会自动重新加载。</span>
               </div>
               <p class="status" id="model-status"></p>
               <p class="card-desc">只支持 GGUF 量化模型：包含主模型和 <code>mmproj</code> 两个 <code>.gguf</code> 文件（Q8_0 合计约 2.4 GB），放在同一文件夹即可。没有模型时上方会显示下载入口；下载后点击「选择…」选中模型文件夹或它的上一级。</p>
@@ -517,8 +534,8 @@
             <section class="card settings-card">
               <h3>任务</h3>
               <div class="field">
-                <span class="field-label">最大并发任务</span>
-                <div class="nselect nselect-compact" id="concurrency-select" data-value="1" tabindex="0" role="combobox" aria-haspopup="listbox" aria-expanded="false" title="最大并发任务">
+                <span class="field-label">任务并发上限</span>
+                <div class="nselect nselect-compact" id="concurrency-select" data-value="1" tabindex="0" role="combobox" aria-haspopup="listbox" aria-expanded="false" title="任务并发上限">
                   <span class="nselect-label">1 个（顺序执行）</span>
                   <svg class="icon nselect-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
                   <div class="nselect-menu" role="listbox">
@@ -531,7 +548,20 @@
                   </div>
                 </div>
               </div>
-              <p class="card-desc">本地识别 / 压字幕与在线翻译各自同时运行的最大任务数。保持 1 时，上一条视频在翻译期间，下一条会提前开始识别；显存或翻译服务限流时建议保持 1。</p>
+              <div class="field">
+                <span class="field-label">空闲释放显存</span>
+                <div class="nselect nselect-compact" id="idle-unload" data-value="0" tabindex="0" role="combobox" aria-haspopup="listbox" aria-expanded="false" title="空闲释放显存">
+                  <span class="nselect-label">关闭</span>
+                  <svg class="icon nselect-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+                  <div class="nselect-menu" role="listbox">
+                    <button class="nselect-option" type="button" role="option" data-value="0">关闭</button>
+                    <button class="nselect-option" type="button" role="option" data-value="10">10 分钟</button>
+                    <button class="nselect-option" type="button" role="option" data-value="30">30 分钟</button>
+                    <button class="nselect-option" type="button" role="option" data-value="60">60 分钟</button>
+                  </div>
+                </div>
+              </div>
+              <p class="card-desc">没有任务运行达到该时间后自动释放模型显存，下次开始任务时会自动重新加载。本地任务并发与在线翻译各自受“任务并发上限”限制；保持 1 时，上一条视频在翻译期间，下一条会提前开始识别。</p>
             </section>
 
             <section class="card settings-card">
@@ -630,8 +660,8 @@
                 </div>
               </div>
               <div class="field">
-                <span class="field-label">翻译并发数</span>
-                <div class="nselect nselect-compact" id="translation-concurrency" data-value="4" tabindex="0" role="combobox" aria-haspopup="listbox" aria-expanded="false" title="翻译并发数">
+                <span class="field-label">翻译批次并发</span>
+                <div class="nselect nselect-compact" id="translation-concurrency" data-value="4" tabindex="0" role="combobox" aria-haspopup="listbox" aria-expanded="false" title="翻译批次并发">
                   <span class="nselect-label">4 路（推荐）</span>
                   <svg class="icon nselect-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
                   <div class="nselect-menu" role="listbox">
@@ -679,6 +709,8 @@
                   <button class="nselect-option" type="button" role="option" data-value="error">仅错误</button>
                 </div>
               </div>
+              <button class="btn" id="copy-logs" type="button">复制日志</button>
+              <button class="btn" id="export-diagnostics" type="button">导出诊断包</button>
               <button class="btn" id="open-log-folder" type="button">打开日志文件夹</button>
               <span class="log-hint">同时写入应用数据目录的 logs/app.log（超过 5 MB 轮转为 app.old.log）。</span>
             </div>
@@ -700,6 +732,26 @@
         </button>
       </div>
       <p class="status editor-status" id="editor-status" role="status" aria-live="polite"></p>
+      <div class="editor-tools">
+        <div class="editor-tool-row">
+          <button class="btn" id="editor-undo" type="button">撤销</button>
+          <label class="editor-shift">整体平移
+            <input type="number" id="editor-shift-seconds" class="editor-num" step="0.1" value="1" aria-label="整体平移秒数" /> 秒
+          </label>
+          <button class="btn" id="editor-shift-apply" type="button">应用平移</button>
+        </div>
+        <div class="editor-tool-row">
+          <input type="text" id="editor-search" class="grow" placeholder="查找文本" aria-label="查找文本" />
+          <input type="text" id="editor-replace" class="grow" placeholder="替换为" aria-label="替换为" />
+          <button class="btn" id="editor-replace-all" type="button">全部替换</button>
+        </div>
+        <div class="editor-tool-row">
+          <button class="btn" id="editor-page-prev" type="button">上一页</button>
+          <span class="editor-page-info" id="editor-page-info"></span>
+          <button class="btn" id="editor-page-next" type="button">下一页</button>
+          <span class="field-hint">每页 200 条，避免长字幕卡顿。</span>
+        </div>
+      </div>
       <div class="editor-list" id="editor-list"></div>
       <div class="actions editor-actions">
         <button class="btn btn-primary" id="editor-save" type="button">

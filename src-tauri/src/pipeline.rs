@@ -985,7 +985,7 @@ fn run_burn_attempt<F: FnMut(u32, String)>(
     }
     cmd.args(["-pix_fmt", "yuv420p"]);
     if has_audio {
-        cmd.args(["-map", "0:a:0?", "-c:a", "aac", "-b:a", "192k"]);
+        cmd.args(["-map", "0:a?", "-c:a", "aac", "-b:a", "192k"]);
     }
     cmd.args(["-movflags", "+faststart"]).arg(output);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1058,7 +1058,7 @@ pub fn burn_in_subtitles<F: FnMut(u32, String)>(
         return Err("只有 SRT / VTT / ASS 字幕可以烧录到视频。".to_string());
     }
     let raw = std::fs::read(subtitle).map_err(|e| format!("读取字幕文件失败：{e}"))?;
-    let text = String::from_utf8_lossy(&raw);
+    let text = crate::subtitle::decode_text(&raw);
     let cues = crate::subtitle::parse_subtitles(&text, &ext);
     if cues.is_empty() {
         return Err("字幕文件里没有可烧录的内容。".to_string());

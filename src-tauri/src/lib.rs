@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_notification::NotificationExt;
 
 type SegmentFn =
     Arc<dyn Fn(&[f32], Option<&str>) -> Result<(String, String), String> + Send + Sync>;
@@ -392,42 +393,52 @@ async fn pick_folder(title: String) -> Option<String> {
 /// Expand dropped/selected paths: folders are walked recursively and
 /// filtered by kind ("media" | "subtitle"), sorted by file name.
 #[tauri::command]
-fn expand_paths(paths: Vec<String>, kind: String) -> Vec<String> {
-    let extensions: &[&str] = if kind == "subtitle" {
-        &["srt", "vtt", "ass"]
-    } else if kind == "burn" {
-        &[
-            "mp4", "mkv", "mov", "avi", "webm", "flv", "ts", "m2ts", "m4v",
-            "wmv", "mpg", "mpeg", "mp3", "wav", "m4a", "flac", "ogg", "aac",
-            "opus", "srt", "vtt", "ass",
-        ]
-    } else {
-        &[
-            "mp4", "mkv", "mov", "avi", "webm", "flv", "ts", "m2ts", "m4v",
-            "wmv", "mpg", "mpeg", "mp3", "wav", "m4a", "flac", "ogg", "aac",
-            "opus",
-        ]
-    };
-    pipeline::expand_paths(&paths, extensions)
+async fn expand_paths(paths: Vec<String>, kind: String) -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let extensions: &[&str] = if kind == "subtitle" {
+            &["srt", "vtt", "ass"]
+        } else if kind == "burn" {
+            &[
+                "mp4", "mkv", "mov", "avi", "webm", "flv", "ts", "m2ts", "m4v",
+                "wmv", "mpg", "mpeg", "mp3", "wav", "m4a", "flac", "ogg", "aac",
+                "opus", "srt", "vtt", "ass",
+            ]
+        } else {
+            &[
+                "mp4", "mkv", "mov", "avi", "webm", "flv", "ts", "m2ts", "m4v",
+                "wmv", "mpg", "mpeg", "mp3", "wav", "m4a", "flac", "ogg", "aac",
+                "opus",
+            ]
+        };
+        pipeline::expand_paths(&paths, extensions)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
-fn list_burn_subtitles(video: String, preferred_code: Option<String>) -> Vec<String> {
-    pipeline::burn_subtitle_candidates(Path::new(&video), preferred_code.as_deref())
-        .into_iter()
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect()
+async fn list_burn_subtitles(video: String, preferred_code: Option<String>) -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        pipeline::burn_subtitle_candidates(Path::new(&video), preferred_code.as_deref())
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
-fn probe_audio_tracks(
+async fn probe_audio_tracks(
     app: AppHandle,
     path: String,
 ) -> Vec<pipeline::AudioTrack> {
-    match ffmpeg_path(&app) {
+    tauri::async_runtime::spawn_blocking(move || match ffmpeg_path(&app) {
         Some(ffmpeg) => pipeline::probe_audio_tracks(&ffmpeg, Path::new(&path)),
         None => Vec::new(),
-    }
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[derive(Serialize)]
@@ -438,58 +449,76 @@ struct SubtitleFileView {
 }
 
 #[tauri::command]
-fn read_subtitle_file(path: String) -> Result<SubtitleFileView, String> {
-    let file = PathBuf::from(&path);
-    let format = file
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    let bytes = std::fs::read(&file)
-        .map_err(|e| format!("读取字幕文件失败：{e}"))?;
-    let content = String::from_utf8_lossy(&bytes).into_owned();
-    let cues = if format == "txt" {
-        content
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .enumerate()
-            .map(|(i, l)| subtitle::Cue {
-                start: i as f64 * 2.0,
-                end: i as f64 * 2.0 + 2.0,
-                text: l.trim().to_string(),
-            })
-            .collect()
-    } else {
-        subtitle::parse_subtitles(&content, &format)
-    };
-    Ok(SubtitleFileView { path, format, cues })
+async fn read_subtitle_file(path: String) -> Result<SubtitleFileView, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<SubtitleFileView, String> {
+        let file = PathBuf::from(&path);
+        let format = file
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let bytes = std::fs::read(&file)
+            .map_err(|e| format!("读取字幕文件失败：{e}"))?;
+        let content = subtitle::decode_text(&bytes);
+        let cues = if format == "txt" {
+            content
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .enumerate()
+                .map(|(i, l)| subtitle::Cue {
+                    start: i as f64 * 2.0,
+                    end: i as f64 * 2.0 + 2.0,
+                    text: l.trim().to_string(),
+                })
+                .collect()
+        } else {
+            subtitle::parse_subtitles(&content, &format)
+        };
+        Ok(SubtitleFileView { path, format, cues })
+    })
+    .await
+    .map_err(|e| format!("读取字幕任务失败：{e}"))?
 }
 
 #[tauri::command]
-fn save_subtitle_file(path: String, mut cues: Vec<subtitle::Cue>) -> Result<(), String> {
-    let file = PathBuf::from(&path);
-    let format = file
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_else(|| "srt".to_string());
-    cues.retain(|c| !c.text.trim().is_empty());
-    let content = if format == "ass" {
-        // Keep the original ASS styles: only Start/End/Text of the matching
-        // Dialogue lines are rewritten. Fall back to a full render when the
-        // file on disk no longer has the same number of cues.
-        std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|original| subtitle::rewrite_ass_dialogues(&original, &cues, true))
-            .unwrap_or_else(|| {
-                let mut sorted = cues.clone();
-                sorted.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
-                subtitle::render(&sorted, "ass")
-            })
-    } else {
-        cues.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
-        subtitle::render(&cues, &format)
-    };
-    let bytes = [vec![0xEF, 0xBB, 0xBF], content.into_bytes()].concat();
-    std::fs::write(&file, bytes).map_err(|e| format!("保存字幕失败：{e}"))
+async fn save_subtitle_file(path: String, mut cues: Vec<subtitle::Cue>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let file = PathBuf::from(&path);
+        let format = file
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_else(|| "srt".to_string());
+        cues.retain(|c| !c.text.trim().is_empty());
+        let content = if format == "ass" {
+            // Keep the original ASS styles: only Start/End/Text of the matching
+            // Dialogue lines are rewritten. Fall back to a full render when the
+            // file on disk no longer has the same number of cues.
+            std::fs::read(&file)
+                .ok()
+                .map(|bytes| subtitle::decode_text(&bytes))
+                .and_then(|original| subtitle::rewrite_ass_dialogues(&original, &cues, true))
+                .unwrap_or_else(|| {
+                    let mut sorted = cues.clone();
+                    sorted.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+                    subtitle::render(&sorted, "ass")
+                })
+        } else {
+            cues.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+            subtitle::render(&cues, &format)
+        };
+        let bytes = [vec![0xEF, 0xBB, 0xBF], content.into_bytes()].concat();
+        if file.is_file() {
+            let backup = file.with_extension(format!("{format}.bak"));
+            let _ = std::fs::copy(&file, backup);
+        }
+        let tmp = file.with_extension(format!("{format}.tmp"));
+        std::fs::write(&tmp, bytes).map_err(|e| format!("保存字幕失败：{e}"))?;
+        std::fs::rename(&tmp, &file).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("保存字幕失败：{e}")
+        })
+    })
+    .await
+    .map_err(|e| format!("保存字幕任务失败：{e}"))?
 }
 
 #[tauri::command]
@@ -649,8 +678,14 @@ async fn test_translation(app: AppHandle) -> Result<String, String> {
     .map_err(|e| format!("测试任务失败：{e}"))?
 }
 
-#[tauri::command]
-fn get_gpu_info() -> Option<String> {
+#[derive(Serialize)]
+struct GpuInfo {
+    name: String,
+    total_mib: u32,
+    free_mib: u32,
+}
+
+fn query_gpu_info() -> Option<GpuInfo> {
     let mut cmd = std::process::Command::new("nvidia-smi");
     #[cfg(windows)]
     {
@@ -659,7 +694,7 @@ fn get_gpu_info() -> Option<String> {
     }
     let output = cmd
         .args([
-            "--query-gpu=name,memory.total",
+            "--query-gpu=name,memory.total,memory.free",
             "--format=csv,noheader,nounits",
         ])
         .output()
@@ -670,9 +705,212 @@ fn get_gpu_info() -> Option<String> {
     let text = String::from_utf8_lossy(&output.stdout);
     let line = text.lines().next()?;
     let mut parts = line.split(',').map(|p| p.trim());
-    let name = parts.next()?;
-    let memory_mib: f64 = parts.next()?.parse().ok()?;
-    Some(format!("{name}（显存 {:.0} GB）", memory_mib / 1024.0))
+    let name = parts.next()?.to_string();
+    let total_mib: f64 = parts.next()?.parse().ok()?;
+    let free_mib: f64 = parts.next()?.parse().ok()?;
+    Some(GpuInfo {
+        name,
+        total_mib: total_mib.round() as u32,
+        free_mib: free_mib.round() as u32,
+    })
+}
+
+#[tauri::command]
+async fn get_gpu_info() -> Option<GpuInfo> {
+    tauri::async_runtime::spawn_blocking(query_gpu_info)
+        .await
+        .ok()
+        .flatten()
+}
+
+#[tauri::command]
+fn close_main_window(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.destroy();
+    }
+}
+
+#[tauri::command]
+fn set_window_title(app: AppHandle, title: String) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_title(&title);
+    }
+}
+
+static KEEP_AWAKE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Prevent the system from sleeping while a queue is active.
+#[tauri::command]
+fn set_keep_awake(active: bool) {
+    KEEP_AWAKE_ACTIVE.store(active, Ordering::SeqCst);
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetThreadExecutionState(flags: u32) -> u32;
+        }
+        let flags = if active { 0x8000_0001 } else { 0x8000_0000 };
+        unsafe {
+            SetThreadExecutionState(flags);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn flash_window_and_beep() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct FlashWInfo {
+        cb_size: u32,
+        hwnd: isize,
+        dw_flags: u32,
+        u_count: u32,
+        dw_timeout: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
+        fn FlashWindowEx(info: *mut FlashWInfo) -> i32;
+        fn MessageBeep(utype: u32) -> i32;
+    }
+    let title: Vec<u16> = OsStr::new("视频字幕生成器")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if hwnd != 0 {
+            let mut info = FlashWInfo {
+                cb_size: std::mem::size_of::<FlashWInfo>() as u32,
+                hwnd,
+                dw_flags: 3 | 12, // FLASHW_ALL | FLASHW_TIMERNOFG
+                u_count: 0,
+                dw_timeout: 0,
+            };
+            FlashWindowEx(&mut info);
+        }
+        MessageBeep(0x40);
+    }
+}
+
+#[cfg(not(windows))]
+fn flash_window_and_beep() {}
+
+#[tauri::command]
+fn notify_done(app: AppHandle, title: String, body: String) {
+    let _ = app
+        .notification()
+        .builder()
+        .title(title.as_str())
+        .body(body.as_str())
+        .show();
+    flash_window_and_beep();
+}
+
+#[tauri::command]
+fn release_model(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    state.warmup_generation.fetch_add(1, Ordering::SeqCst);
+    let had_model = {
+        let mut guard = state.llama.lock().map_err(|_| "模型状态异常".to_string())?;
+        guard.take().is_some()
+    };
+    llama::kill_resident_server();
+    if had_model {
+        set_model_status(&app, "unloaded");
+        log_event(&app, "info", "已释放模型显存，下次任务会自动重新加载。");
+    }
+    Ok(had_model)
+}
+
+#[tauri::command]
+async fn export_diagnostics(app: AppHandle, log_text: String) -> Result<Option<String>, String> {
+    let data_dir = app_data_dir(&app)?;
+    let app_config = config::load_config(&data_dir);
+    let gpu = query_gpu_info()
+        .map(|g| format!("{}（显存 {:.1} GB，可用 {:.1} GB）", g.name, g.total_mib as f64 / 1024.0, g.free_mib as f64 / 1024.0))
+        .unwrap_or_else(|| "未检测到 NVIDIA 显卡".to_string());
+    let config_text = serde_json::to_string_pretty(&app_config).unwrap_or_default();
+    let body = format!(
+        "视频字幕生成器 诊断信息\n版本: {}\n系统: {} {}\nGPU: {}\n组件: ffmpeg={} llama={} 角色分离={}\n\n--- 配置（不含 API Key）---\n{}\n\n--- 日志 ---\n{}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        gpu,
+        if ffmpeg_path(&app).is_some() { "就绪" } else { "缺失" },
+        if llama_server_path(&app).is_some() { "就绪" } else { "缺失" },
+        if diarizer_for(&app).is_some() { "就绪" } else { "缺失" },
+        config_text,
+        log_text
+    );
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file = rfd::AsyncFileDialog::new()
+        .set_title("导出诊断信息")
+        .set_file_name(format!("qwen3-asr-diagnostics-{stamp}.txt"))
+        .save_file()
+        .await;
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    let path = file.path().to_path_buf();
+    std::fs::write(&path, body).map_err(|e| format!("写入诊断文件失败：{e}"))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[cfg(windows)]
+fn ensure_single_instance() -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            attrs: *mut std::ffi::c_void,
+            initial_owner: i32,
+            name: *const u16,
+        ) -> *mut std::ffi::c_void;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+    }
+    let mutex_name: Vec<u16> = OsStr::new("Local\\com.heliar.qwen3-asr-subtitle")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // Handle stays open for the process lifetime on purpose.
+    let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, mutex_name.as_ptr()) };
+    if handle.is_null() {
+        return true;
+    }
+    if std::io::Error::last_os_error().raw_os_error() != Some(183) {
+        return true;
+    }
+    let title: Vec<u16> = OsStr::new("视频字幕生成器")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if hwnd != 0 {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, 9); // SW_RESTORE
+            }
+            ShowWindow(hwnd, 5); // SW_SHOW
+            SetForegroundWindow(hwnd);
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn ensure_single_instance() -> bool {
+    true
 }
 
 #[tauri::command]
@@ -896,7 +1134,16 @@ fn write_subtitle_text(
     };
     // UTF-8 BOM so Windows players detect the encoding.
     let bytes = [vec![0xEF, 0xBB, 0xBF], content.as_bytes().to_vec()].concat();
-    std::fs::write(&output, bytes).map_err(|e| format!("写入字幕失败：{e}"))?;
+    let ext = output
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "sub".to_string());
+    let tmp = output.with_extension(format!("{ext}.tmp"));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("写入字幕失败：{e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, &output) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入字幕失败：{e}"));
+    }
     Ok(output)
 }
 
@@ -1359,29 +1606,59 @@ fn start_f2_recognize(
     Ok(())
 }
 
+fn checkpoint_file(app: &AppHandle, file: &str) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let data_dir = app_data_dir(app).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    file.hash(&mut hasher);
+    Some(
+        data_dir
+            .join("checkpoints")
+            .join(format!("{:016x}.json", hasher.finish())),
+    )
+}
+
 fn take_translate_checkpoint(
+    app: &AppHandle,
     state: &AppState,
     file: &str,
 ) -> translate::TranslationCheckpoint {
-    state
-        .translate_checkpoints
-        .lock()
-        .unwrap()
-        .remove(file)
+    if let Some(checkpoint) = state.translate_checkpoints.lock().unwrap().remove(file) {
+        return checkpoint;
+    }
+    checkpoint_file(app, file)
+        .and_then(|path| std::fs::read(&path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }
 
 fn save_translate_checkpoint(
+    app: &AppHandle,
     state: &AppState,
     file: &str,
     checkpoint: translate::TranslationCheckpoint,
 ) {
     if checkpoint.completed_cues() > 0 {
+        if let Some(path) = checkpoint_file(app, file) {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(bytes) = serde_json::to_vec(&checkpoint) {
+                let _ = std::fs::write(&path, bytes);
+            }
+        }
         state
             .translate_checkpoints
             .lock()
             .unwrap()
             .insert(file.to_string(), checkpoint);
+    }
+}
+
+fn clear_translate_checkpoint(app: &AppHandle, state: &AppState, file: &str) {
+    state.translate_checkpoints.lock().unwrap().remove(file);
+    if let Some(path) = checkpoint_file(app, file) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -1465,7 +1742,7 @@ fn start_f2_translate(
             speakers,
             detected_language,
         } = recognized;
-        let mut checkpoint = take_translate_checkpoint(&state, &file);
+        let mut checkpoint = take_translate_checkpoint(&app_handle, &state, &file);
         let app_for_progress = app_handle.clone();
         let file_for_progress = file.clone();
         let job_id_progress = job_id_event.clone();
@@ -1508,6 +1785,7 @@ fn start_f2_translate(
                 match write_subtitle(&main_output, &final_cues, &format, overwrite) {
                     Ok(output) => {
                         state.f2_recognized.lock().unwrap().remove(&file);
+                        clear_translate_checkpoint(&app_handle, &state, &file);
                         emit(serde_json::json!({
                             "type": "file_done",
                             "file": &file,
@@ -1523,7 +1801,7 @@ fn start_f2_translate(
                         }));
                     }
                     Err(message) => {
-                        save_translate_checkpoint(&state, &file, checkpoint);
+                        save_translate_checkpoint(&app_handle, &state, &file, checkpoint);
                         emit(serde_json::json!({
                             "type": "file_error", "file": &file,
                             "message": message,
@@ -1535,7 +1813,7 @@ fn start_f2_translate(
                 }
             }
             Err(message) if message == "已取消" => {
-                save_translate_checkpoint(&state, &file, checkpoint);
+                save_translate_checkpoint(&app_handle, &state, &file, checkpoint);
                 emit(serde_json::json!({ "type": "cancelled" }));
                 emit(serde_json::json!({
                     "type": "done", "succeeded": 0, "failed": 0,
@@ -1548,7 +1826,7 @@ fn start_f2_translate(
                 } else {
                     String::new()
                 };
-                save_translate_checkpoint(&state, &file, checkpoint);
+                save_translate_checkpoint(&app_handle, &state, &file, checkpoint);
                 let mut original_cues = cues.clone();
                 label_cues(&mut original_cues, &speakers);
                 let _ = write_subtitle(&main_output, &original_cues, &format, overwrite);
@@ -1567,9 +1845,14 @@ fn start_f2_translate(
 }
 
 #[tauri::command]
-fn discard_f2_recognition(state: State<'_, AppState>, file: String) {
+fn discard_f2_recognition(app: AppHandle, state: State<'_, AppState>, file: String) {
     state.f2_recognized.lock().unwrap().remove(&file);
-    state.translate_checkpoints.lock().unwrap().remove(&file);
+    clear_translate_checkpoint(&app, &state, &file);
+}
+
+#[tauri::command]
+fn discard_translation_checkpoint(app: AppHandle, state: State<'_, AppState>, file: String) {
+    clear_translate_checkpoint(&app, &state, &file);
 }
 
 /// Translate existing subtitle files (.srt / .vtt / .ass).
@@ -1668,7 +1951,7 @@ fn start_subtitle_translation(
                 continue;
             }
             let content = match std::fs::read(&input) {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Ok(bytes) => subtitle::decode_text(&bytes),
                 Err(e) => {
                     failed += 1;
                     emit(serde_json::json!({
@@ -1699,7 +1982,7 @@ fn start_subtitle_translation(
                 "type": "progress", "file": file, "percent": 5,
                 "message": format!("翻译成{}中：0/{} 条", translation.target_language, cues.len()),
             }));
-            let mut checkpoint = take_translate_checkpoint(&state, file);
+            let mut checkpoint = take_translate_checkpoint(&app_handle, &state, file);
             let app_for_progress = app_handle.clone();
             let file_for_progress = file.clone();
             let job_id_progress = job_id_event.clone();
@@ -1752,6 +2035,7 @@ fn start_subtitle_translation(
                     match written {
                         Ok(written) => {
                             succeeded += 1;
+                            clear_translate_checkpoint(&app_handle, &state, file);
                             emit(serde_json::json!({
                                 "type": "file_done",
                                 "file": file,
@@ -1764,7 +2048,7 @@ fn start_subtitle_translation(
                             }));
                         }
                         Err(message) => {
-                            save_translate_checkpoint(&state, file, checkpoint);
+                            save_translate_checkpoint(&app_handle, &state, file, checkpoint);
                             failed += 1;
                             emit(serde_json::json!({
                                 "type": "file_error", "file": file,
@@ -1774,7 +2058,7 @@ fn start_subtitle_translation(
                     }
                 }
                 Err(message) if message == "已取消" => {
-                    save_translate_checkpoint(&state, file, checkpoint);
+                    save_translate_checkpoint(&app_handle, &state, file, checkpoint);
                     cancelled = true;
                     break;
                 }
@@ -1785,7 +2069,7 @@ fn start_subtitle_translation(
                     } else {
                         String::new()
                     };
-                    save_translate_checkpoint(&state, file, checkpoint);
+                    save_translate_checkpoint(&app_handle, &state, file, checkpoint);
                     failed += 1;
                     emit(serde_json::json!({
                         "type": "file_error", "file": file,
@@ -1943,7 +2227,11 @@ fn start_burn_in(
 }
 
 pub fn run() {
+    if !ensure_single_instance() {
+        return;
+    }
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .manage(AppState::default())
         .setup(|app| {
             // Keep the model resident from startup until exit.
@@ -1971,6 +2259,13 @@ pub fn run() {
             pick_media_files,
             pick_subtitle_files,
             get_gpu_info,
+            close_main_window,
+            set_window_title,
+            notify_done,
+            set_keep_awake,
+            release_model,
+            export_diagnostics,
+            discard_translation_checkpoint,
             open_folder,
             open_url,
             write_log,
@@ -1997,6 +2292,28 @@ pub fn run() {
             llama::kill_resident_server();
         }
     });
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_utf8_bom_utf16_and_gbk() {
+        assert_eq!(subtitle::decode_text("\u{feff}你好".as_bytes()), "你好");
+        let mut le = vec![0xFF, 0xFE];
+        for unit in "你好".encode_utf16() {
+            le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(subtitle::decode_text(&le), "你好");
+        let mut be = vec![0xFE, 0xFF];
+        for unit in "你好".encode_utf16() {
+            be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(subtitle::decode_text(&be), "你好");
+        #[cfg(windows)]
+        assert_eq!(subtitle::decode_text(&[0xC4, 0xE3, 0xBA, 0xC3]), "你好");
+    }
 }
 
 #[cfg(test)]

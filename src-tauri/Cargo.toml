@@ -26,6 +26,8 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 # windows-native enables the real Windows Credential Manager backend;
 # without it keyring falls back to an in-memory mock store.
 keyring = { version = "3", features = ["windows-native"] }
+# Native Windows toast notifications when a queue finishes.
+tauri-plugin-notification = "2"
 [profile.release]
 lto = true
 codegen-units = 1

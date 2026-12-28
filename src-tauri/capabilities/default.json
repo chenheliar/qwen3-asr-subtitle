@@ -3,7 +3,8 @@
     "description": "Default capability for the main window",
     "identifier": "default",
     "permissions": [
-        "core:default"
+        "core:default",
+        "core:window:allow-destroy"
     ],
     "windows": [
         "main"

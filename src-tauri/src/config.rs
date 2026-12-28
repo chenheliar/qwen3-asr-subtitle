@@ -35,6 +35,8 @@ pub struct UiSettings {
     pub burn_font_size: Option<u32>,
     pub burn_color: Option<String>,
     pub max_concurrency: usize,
+    /// Release the resident model after this many idle minutes (None = never).
+    pub idle_unload_minutes: Option<u32>,
     pub log_level: Option<String>,
 }
 
@@ -54,6 +56,7 @@ impl Default for UiSettings {
             burn_font_size: None,
             burn_color: None,
             max_concurrency: 1,
+            idle_unload_minutes: None,
             log_level: None,
         }
     }
@@ -147,7 +150,12 @@ pub fn load_config(app_data_dir: &Path) -> AppConfig {
 pub fn save_config(app_data_dir: &Path, config: &AppConfig) -> Result<(), String> {
     fs::create_dir_all(app_data_dir).map_err(|e| e.to_string())?;
     let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
-    fs::write(config_file(app_data_dir), text).map_err(|e| e.to_string())
+    let tmp = app_data_dir.join("config.json.tmp");
+    fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, config_file(app_data_dir)).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
 }
 
 /// Where the configured GGUF model lives.

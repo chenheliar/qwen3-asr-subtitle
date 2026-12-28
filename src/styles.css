@@ -419,6 +419,7 @@ textarea { resize: vertical; padding: 8px 10px; line-height: 1.65; }
 .q-main { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 3px; }
 .q-name { overflow: hidden; font-size: 13px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .q-sub { display: block; overflow: hidden; color: var(--muted-foreground); font-size: 11px; line-height: 1.5; text-overflow: ellipsis; white-space: nowrap; }
+.q-sub.q-error-text { color: var(--destructive); white-space: normal; overflow-wrap: anywhere; }
 .q-state { display: inline-flex; align-items: center; gap: 6px; color: var(--muted-foreground); font-size: 12px; white-space: nowrap; }
 .q-state::before { content: ""; width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: currentColor; }
 .queue li.waiting .q-state { color: var(--warning); }
@@ -547,6 +548,14 @@ textarea { resize: vertical; padding: 8px 10px; line-height: 1.65; }
 .cue-time { width: 112px; min-height: 28px; padding: 4px 8px; font-size: 12px; font-variant-numeric: tabular-nums; }
 .cue-text { width: 100%; min-height: 54px; font-size: 13px; }
 .editor-actions { margin-top: 0; padding-top: 12px; border-top: 1px solid var(--border); }
+.editor-tools { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.editor-tool-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.editor-shift { display: inline-flex; align-items: center; gap: 4px; color: var(--muted-foreground); font-size: 12px; }
+.editor-num { width: 72px; }
+.editor-page-info { color: var(--muted-foreground); font-size: 11px; font-variant-numeric: tabular-nums; }
+.cue-ops { display: flex; flex-wrap: wrap; gap: 4px; margin-left: auto; }
+.cue-op { padding: 2px 6px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); color: var(--muted-foreground); font-size: 11px; cursor: pointer; }
+.cue-op:hover { background: var(--accent); color: var(--accent-foreground); }
 
 /* ---------------------------------------------------- modal & toast ---- */
 .modal {

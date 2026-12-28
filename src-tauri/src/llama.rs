@@ -87,8 +87,16 @@ fn free_port() -> Result<u16, String> {
 
 impl LlamaServer {
     pub fn start(binary: &Path, model: &Path, mmproj: &Path) -> Result<Self, String> {
-        // CUDA only — never fall back to CPU or another backend.
-        Self::start_with_ngl(binary, model, mmproj, 99)
+        match Self::start_with_ngl(binary, model, mmproj, 99) {
+            Ok(server) => Ok(server),
+            Err(cuda_err) if !cuda_err.contains("加载模型超时") => {
+                // No usable CUDA: fall back to CPU (slower but still works).
+                Self::start_with_ngl(binary, model, mmproj, 0).map_err(|cpu_err| {
+                    format!("CUDA 加载失败：{cuda_err}；CPU 回退也失败：{cpu_err}")
+                })
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn start_with_ngl(
@@ -155,7 +163,7 @@ impl LlamaServer {
                 let mut child = self.child.lock().unwrap();
                 if let Ok(Some(status)) = child.try_wait() {
                     return Err(format!(
-                        "CUDA 版 llama.cpp 引擎启动失败（退出码 {status}），请确认 NVIDIA 驱动支持 CUDA 且 GGUF 模型文件完整。"
+                        "llama.cpp 引擎启动失败（退出码 {status}），请确认 GGUF 模型文件完整，且显卡驱动支持 CUDA（或可回退 CPU）。"
                     ));
                 }
             }

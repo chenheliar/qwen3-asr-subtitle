@@ -9,6 +9,7 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const { getCurrentWebview } = window.__TAURI__.webview;
+const { getCurrentWindow } = window.__TAURI__.window;
 
 const MEDIA_EXTENSIONS = new Set([
   "mp4", "mkv", "mov", "avi", "webm", "flv", "ts", "m2ts", "m4v", "wmv",
@@ -84,7 +85,12 @@ const state = {
   translationReady: false,
   logLevel: "info",
   logs: [],
-  editor: { path: null, format: "srt", dirty: false },
+  idleUnloadMinutes: 0,
+  wasBusy: false,
+  batchStartedAt: 0,
+  keepAwake: false,
+  nativeTitle: "",
+  editor: { path: null, format: "srt", dirty: false, cues: [], undo: [], page: 0, pageSize: 200 },
 };
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -370,6 +376,7 @@ function saveUiPrefs() {
           burn_color: state.burn.color,
           max_concurrency: state.maxConcurrency,
           log_level: state.logLevel,
+          idle_unload_minutes: state.idleUnloadMinutes || null,
         },
       });
     } catch (err) {
@@ -398,6 +405,8 @@ async function loadUiSettings() {
     }
     const lvl = String(ui.log_level || "").toLowerCase();
     if (LOG_LEVELS[lvl] !== undefined) state.logLevel = lvl;
+    const idle = Number(ui.idle_unload_minutes);
+    if (Number.isFinite(idle) && idle > 0) state.idleUnloadMinutes = Math.round(idle);
   } catch (err) {
     log(`读取界面设置失败：${err}`, "error");
   }
@@ -501,6 +510,7 @@ function modelStatusText() {
   const suffix = {
     resident: "（已常驻）",
     loading: "（加载中…）",
+    unloaded: "（已释放，任务时自动加载）",
     unconfigured: "",
   }[state.modelStatus] ||
     (state.modelStatus.startsWith("error:") ? "（加载失败）" : "");
@@ -518,7 +528,10 @@ function refreshModelStatus() {
   if (state.modelStatus.startsWith("error:")) {
     $("model-status").textContent =
       `模型预加载失败：${state.modelStatus.slice(6)} 生成字幕时会重试。`;
+  } else if (status === "unloaded") {
+    $("model-status").textContent = "模型显存已释放，下次开始任务时会自动重新加载。";
   }
+  scheduleIdleUnload();
 }
 function updateDownloadHints() {
   const modelHint = $("model-missing-hint");
@@ -577,7 +590,7 @@ async function refreshSetup() {
   if (!state.runtime.ffmpegReady || !state.runtime.llamaReady) {
     $("model-status").textContent = "安装包缺少运行组件，请重新安装应用。";
   } else if (info.model_ready && !state.modelStatus.startsWith("error:")) {
-    $("model-status").textContent = "模型文件已配置好，启动后常驻显卡。";
+    $("model-status").textContent = "模型文件已配置好，启动后加载到显卡；可在设置里手动释放，或设置空闲自动释放显存。";
   } else if (!info.model_ready) {
     $("model-status").textContent = info.model_path
       ? "找不到有效的模型文件，请重新选择模型文件夹，或从上方下载。"
@@ -1211,6 +1224,44 @@ async function openOutputFolder(item) {
   }
 }
 
+function clearItemError(item) {
+  item.error = null;
+  if (item.sub.classList.contains("q-error-text")) {
+    item.sub.textContent = item._subBeforeError || item.path;
+    item.sub.title = "";
+    item.sub.classList.remove("q-error-text");
+  }
+}
+function setItemError(item, message) {
+  item._subBeforeError = item.sub.textContent && !item.sub.classList.contains("q-error-text")
+    ? item.sub.textContent
+    : (item._subBeforeError || item.path);
+  item.error = message;
+  item.sub.textContent = message;
+  item.sub.title = message;
+  item.sub.classList.add("q-error-text");
+}
+async function copyText(text, okMessage) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (_) {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (_) {}
+    area.remove();
+    if (!ok) {
+      showToast("复制失败，请从运行日志中手动复制", "error");
+      return;
+    }
+  }
+  if (okMessage) showToast(okMessage, "success");
+}
+
 function renderItemActions(item) {
   item.actionsEl.innerHTML = "";
   const { feature } = item;
@@ -1284,6 +1335,9 @@ function renderItemActions(item) {
       makeButton("打开目录", "", () => openOutputFolder(item), "folder"));
   }
   if (item.status === "error" || item.status === "cancelled") {
+    if (item.status === "error" && item.error) {
+      item.actionsEl.appendChild(makeButton("复制错误", "", () => copyText(item.error, "错误信息已复制"), "file"));
+    }
     item.actionsEl.appendChild(makeButton("重试", "primary", () => retryItem(item), "retry"));
   }
   const remove = makeButton("移除", "q-remove", () => removeItem(item), "x");
@@ -1316,7 +1370,7 @@ function addQueueItem(feature, path) {
     feature, path, li, badge, sub, time, actionsEl,
     status: "queued", output: null, audioTrack: 0, tracks: null,
     snapshot: null, runningJobId: null, removed: false,
-    startedAt: null, finishedAt: null,
+    startedAt: null, finishedAt: null, error: null, _subBeforeError: null,
   };
   state.features[feature].items.set(path, item);
   renderItemActions(item);
@@ -1327,6 +1381,7 @@ function addQueueItem(feature, path) {
 function removeItem(item) {
   if (item.removed) return;
   if (item.feature === "f2") discardF2Pending(item.path);
+  else if (item.feature === "f3") discardTranslationCheckpoint(item.path);
   item.removed = true;
   const wasRunning = Boolean(item.runningJobId);
   if (wasRunning) {
@@ -1360,11 +1415,23 @@ function retryItem(item) {
     }
   }
   resetItemTiming(item);
+  clearItemError(item);
   item.status = "queued";
   item.li.classList.remove("error", "done", "cancelled");
   item.badge.textContent = "排队中";
   renderItemActions(item);
   enqueueItem(item, item.snapshot);
+}
+
+function retryFailedItems(feature) {
+  const failed = [...state.features[feature].items.values()].filter(
+    (item) => !item.removed && item.status === "error"
+  );
+  if (!failed.length) {
+    showToast("没有失败的任务", "info");
+    return;
+  }
+  for (const item of failed) retryItem(item);
 }
 
 function featureJobsRunning(feature) {
@@ -1385,6 +1452,109 @@ function updateFeatureProgress(feature) {
   return true;
 }
 
+function hasActiveWork() {
+  return (
+    [...state.runningJobs.values()].some((job) => !job.item.removed) ||
+    state.jobQueue.length > 0 ||
+    Object.values(state.features).some((feat) =>
+      [...feat.items.values()].some(
+        (item) => !item.removed && ["running", "queued", "waiting"].includes(item.status)
+      )
+    )
+  );
+}
+
+function persistPendingQueue() {
+  const rows = [];
+  for (const feature of ["f1", "f2", "f3", "f4"]) {
+    for (const item of state.features[feature].items.values()) {
+      if (item.removed) continue;
+      const pending =
+        ["running", "queued"].includes(item.status) ||
+        state.jobQueue.some((job) => job.item === item);
+      if (!pending) continue;
+      let snapshot = item.snapshot;
+      if (snapshot && snapshot.kind === "f2_translate") {
+        snapshot = item.f2RecognizeSnapshot || null;
+      }
+      if (feature === "f4" && !snapshot) continue;
+      rows.push({
+        feature,
+        path: item.path,
+        audioTrack: item.audioTrack || 0,
+        snapshot: snapshot || null,
+      });
+    }
+  }
+  try {
+    if (rows.length) localStorage.setItem("qwensub-pending-queue", JSON.stringify(rows));
+    else localStorage.removeItem("qwensub-pending-queue");
+  } catch (_) {}
+}
+
+async function restorePendingQueue() {
+  let rows = [];
+  try {
+    rows = JSON.parse(localStorage.getItem("qwensub-pending-queue") || "[]");
+  } catch (_) {
+    rows = [];
+  }
+  if (!Array.isArray(rows) || !rows.length) return;
+  let restored = 0;
+  for (const row of rows) {
+    if (!row || !["f1", "f2", "f3", "f4"].includes(row.feature) || !row.path) continue;
+    if ((row.feature === "f2" || row.feature === "f3") && !state.hasApiKey) continue;
+    const item = addQueueItem(row.feature, row.path);
+    if (!item) continue;
+    item.audioTrack = Number(row.audioTrack) || 0;
+    let snapshot = row.snapshot || null;
+    if (snapshot && snapshot.kind === "f2_translate" && !row.recognizeSnapshot) snapshot = null;
+    if (row.feature === "f4" && !snapshot) {
+      item.removed = true;
+      item.li.remove();
+      state.features[row.feature].items.delete(row.path);
+      continue;
+    }
+    enqueueItem(item, snapshot);
+    restored += 1;
+  }
+  persistPendingQueue();
+  if (restored) {
+    const message = "已恢复 " + restored + " 个上次未完成的任务";
+    log(message, "info");
+    showToast(message, "info");
+  }
+}
+
+let idleUnloadTimer = null;
+function scheduleIdleUnload() {
+  clearTimeout(idleUnloadTimer);
+  idleUnloadTimer = null;
+  if (!state.idleUnloadMinutes || state.modelStatus !== "resident" || hasActiveWork()) return;
+  idleUnloadTimer = setTimeout(async () => {
+    idleUnloadTimer = null;
+    if (hasActiveWork() || state.modelStatus !== "resident") return;
+    try {
+      const released = await invoke("release_model");
+      if (released) showToast("已自动释放模型显存", "info");
+    } catch (err) {
+      log("自动释放模型显存失败：" + err, "warn");
+    }
+  }, state.idleUnloadMinutes * 60000);
+}
+
+function logStamp(entry) {
+  const d = new Date(entry.time);
+  const pad = (n) => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " +
+    pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+}
+function formatLogsForExport() {
+  return state.logs.map((entry) =>
+    "[" + logStamp(entry) + "] [" + (LOG_LABELS[entry.level] || entry.level) + "] " + entry.message
+  ).join("\n");
+}
+
 function refreshRunDots() {
   for (const f of ["f1", "f2", "f3", "f4"]) {
     const running = featureJobsRunning(f);
@@ -1399,8 +1569,62 @@ function refreshRunDots() {
     const queued = state.jobQueue.some((job) => job.feature === f && !job.item.removed);
     $(`dot-${f}`).classList.toggle("hidden", !(running || queued));
     $(`cancel-${f}`).disabled = !cancelable;
+    const retryFailed = $(`retry-failed-${f}`);
+    if (retryFailed) {
+      retryFailed.disabled = ![...state.features[f].items.values()].some(
+        (item) => !item.removed && item.status === "error"
+      );
+    }
     updateFeatureTotal(f);
   }
+  const activeCount = Object.values(state.features).reduce(
+    (count, feat) =>
+      count + [...feat.items.values()].filter(
+        (item) => !item.removed && ["running", "queued", "waiting"].includes(item.status)
+      ).length,
+    0
+  );
+  const busy = hasActiveWork();
+  const nativeTitle = activeCount ? "(" + activeCount + ") 视频字幕生成器" : "视频字幕生成器";
+  document.title = nativeTitle;
+  if (state.nativeTitle !== nativeTitle) {
+    state.nativeTitle = nativeTitle;
+    invoke("set_window_title", { title: nativeTitle }).catch(() => {});
+  }
+  if (busy !== state.keepAwake) {
+    state.keepAwake = busy;
+    invoke("set_keep_awake", { active: busy }).catch(() => {});
+  }
+  if (busy) {
+    if (!state.wasBusy) state.batchStartedAt = Date.now();
+    clearTimeout(idleUnloadTimer);
+    idleUnloadTimer = null;
+  } else if (state.wasBusy) {
+    const since = state.batchStartedAt || 0;
+    let done = 0;
+    let failed = 0;
+    let cancelled = 0;
+    for (const feat of Object.values(state.features)) {
+      for (const item of feat.items.values()) {
+        if (item.removed || !item.finishedAt || item.finishedAt < since) continue;
+        if (item.status === "done") done += 1;
+        else if (item.status === "error") failed += 1;
+        else if (item.status === "cancelled") cancelled += 1;
+      }
+    }
+    if (done + failed + cancelled > 0 && (!document.hasFocus() || document.hidden)) {
+      const parts = ["成功 " + done];
+      if (failed) parts.push("失败 " + failed);
+      if (cancelled) parts.push("已取消 " + cancelled);
+      invoke("notify_done", {
+        title: "字幕任务全部结束",
+        body: parts.join("，"),
+      }).catch(() => {});
+    }
+    scheduleIdleUnload();
+  }
+  state.wasBusy = busy;
+  persistPendingQueue();
 }
 
 function buildJob(item, snapshot) {
@@ -1608,6 +1832,10 @@ function discardF2Pending(file) {
   if (!file) return;
   invoke("discard_f2_recognition", { file }).catch(() => {});
 }
+function discardTranslationCheckpoint(file) {
+  if (!file) return;
+  invoke("discard_translation_checkpoint", { file }).catch(() => {});
+}
 
 function pumpQueue() {
   // Local GPU work (recognition / burn-in) and remote translation run in
@@ -1722,6 +1950,7 @@ function clearFeatureList(feature) {
   state.jobQueue = state.jobQueue.filter((job) => job.feature !== feature);
   for (const item of [...state.features[feature].items.values()]) {
     if (feature === "f2") discardF2Pending(item.path);
+    else if (feature === "f3") discardTranslationCheckpoint(item.path);
     item.removed = true;
     item.li.remove();
   }
@@ -1832,14 +2061,27 @@ async function addFiles(feature, paths) {
     await addBurnFiles(accepted);
     return;
   }
+  const toProbe = [];
   for (const path of accepted) {
     const item = addQueueItem(feature, path);
     if (!item) continue;
     if (feature === "f1" || feature === "f2") {
+      toProbe.push({ item, path });
+    } else {
+      enqueueItem(item);
+    }
+  }
+  // Probe tracks with a small worker pool so large folders do not block.
+  const pendingProbe = toProbe.slice();
+  const worker = async () => {
+    while (pendingProbe.length) {
+      const { item, path } = pendingProbe.shift();
+      if (item.removed) continue;
       let tracks = [];
       try {
         tracks = await invoke("probe_audio_tracks", { path });
       } catch (_) { tracks = []; }
+      if (item.removed) continue;
       if (tracks && tracks.length > 1) {
         item.tracks = tracks;
         item.status = "waiting";
@@ -1847,11 +2089,13 @@ async function addFiles(feature, paths) {
         item.badge.textContent = `有 ${tracks.length} 条音轨`;
         item.sub.textContent = "请选择要识别的音轨";
         renderItemActions(item);
-        continue;
+        refreshRunDots();
+      } else {
+        enqueueItem(item);
       }
     }
-    enqueueItem(item);
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, pendingProbe.length) }, worker));
 }
 
 for (const f of ["f1", "f2", "f3", "f4"]) {
@@ -1878,7 +2122,24 @@ for (const f of ["f1", "f2", "f3", "f4"]) {
   $(`cancel-${f}`).addEventListener("click", () => {
     cancelAllFeature(f);
   });
-  $(`clear-${f}`).addEventListener("click", () => {
+  const retryFailedButton = $(`retry-failed-${f}`);
+  if (retryFailedButton) {
+    retryFailedButton.addEventListener("click", () => retryFailedItems(f));
+  }
+  $(`clear-${f}`).addEventListener("click", async () => {
+    const active =
+      [...state.runningJobs.values()].some((job) => job.feature === f && !job.item.removed) ||
+      state.jobQueue.some((job) => job.feature === f && !job.item.removed) ||
+      [...state.features[f].items.values()].some(
+        (item) => !item.removed && ["running", "queued", "waiting"].includes(item.status)
+      );
+    if (active) {
+      const ok = await showConfirmDialog(
+        "还有任务正在运行或排队，清空会取消它们并移除所有队列记录。",
+        { title: "清空列表", confirmText: "清空并取消", danger: true }
+      );
+      if (!ok) return;
+    }
     clearFeatureList(f);
   });
 }
@@ -1899,6 +2160,126 @@ function parseCueTime(value) {
   if (parts.length === 3) return parts[0] * 60 + parts[1] + parts[2] / 1000;
   return null;
 }
+function pushEditorUndo() {
+  const ed = state.editor;
+  ed.undo.push(ed.cues.map((cue) => ({ ...cue })));
+  if (ed.undo.length > 50) ed.undo.shift();
+}
+function undoEditor() {
+  const ed = state.editor;
+  if (!ed.undo.length) return;
+  ed.cues = ed.undo.pop();
+  ed.dirty = true;
+  renderEditor();
+}
+function renderEditor() {
+  const ed = state.editor;
+  const list = $("editor-list");
+  list.innerHTML = "";
+  const total = ed.cues.length;
+  const pageSize = ed.pageSize || 200;
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  ed.page = Math.max(0, Math.min(pages - 1, ed.page || 0));
+  const startIndex = ed.page * pageSize;
+  const endIndex = Math.min(total, startIndex + pageSize);
+  $("editor-page-info").textContent = "第 " + (ed.page + 1) + "/" + pages + " 页 · 共 " + total + " 条";
+  $("editor-page-prev").disabled = ed.page <= 0;
+  $("editor-page-next").disabled = ed.page >= pages - 1;
+  $("editor-undo").disabled = ed.undo.length === 0;
+  for (let i = startIndex; i < endIndex; i++) {
+    const cue = ed.cues[i];
+    const row = document.createElement("div");
+    row.className = "cue-row";
+    const times = document.createElement("div");
+    times.className = "cue-times";
+    const index = document.createElement("span");
+    index.className = "cue-index";
+    index.textContent = "#" + (i + 1);
+    const start = document.createElement("input");
+    start.className = "cue-time cue-start";
+    start.value = cue.start;
+    const arrow = document.createElement("span");
+    arrow.textContent = "→";
+    const end = document.createElement("input");
+    end.className = "cue-time cue-end";
+    end.value = cue.end;
+    const ops = document.createElement("span");
+    ops.className = "cue-ops";
+    const addOp = (label, fn) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cue-op";
+      btn.textContent = label;
+      btn.addEventListener("click", fn);
+      ops.appendChild(btn);
+    };
+    const text = document.createElement("textarea");
+    text.className = "cue-text";
+    text.rows = Math.max(1, cue.text.split("\n").length);
+    text.value = cue.text;
+    start.addEventListener("input", () => { ed.cues[i].start = start.value; ed.dirty = true; });
+    end.addEventListener("input", () => { ed.cues[i].end = end.value; ed.dirty = true; });
+    text.addEventListener("input", () => { ed.cues[i].text = text.value; ed.dirty = true; });
+    addOp("拆分", () => {
+      const raw = ed.cues[i].text;
+      let cut = text.selectionStart || 0;
+      if (cut <= 0 || cut >= raw.length) cut = Math.ceil(raw.length / 2);
+      const first = raw.slice(0, cut).trim();
+      const second = raw.slice(cut).trim();
+      if (!first || !second) {
+        showToast("文本太短或光标位置无法拆分", "info");
+        return;
+      }
+      const startSec = parseCueTime(ed.cues[i].start);
+      const endSec = parseCueTime(ed.cues[i].end);
+      if (startSec === null || endSec === null || endSec <= startSec) {
+        showToast("请先修正这条字幕的时间", "error");
+        return;
+      }
+      pushEditorUndo();
+      const mid = formatCueTime((startSec + endSec) / 2);
+      ed.cues[i].text = first;
+      ed.cues[i].end = mid;
+      ed.cues.splice(i + 1, 0, { start: mid, end: formatCueTime(endSec), text: second });
+      ed.dirty = true;
+      renderEditor();
+    });
+    addOp("合并下一条", () => {
+      if (i + 1 >= ed.cues.length) {
+        showToast("已经是最后一条", "info");
+        return;
+      }
+      pushEditorUndo();
+      const next = ed.cues[i + 1];
+      ed.cues[i].text = ed.cues[i].text + (ed.cues[i].text && next.text ? "\n" : "") + next.text;
+      ed.cues[i].end = next.end;
+      ed.cues.splice(i + 1, 1);
+      ed.dirty = true;
+      renderEditor();
+    });
+    addOp("下方插入", () => {
+      pushEditorUndo();
+      const endSec = parseCueTime(ed.cues[i].end);
+      const base = endSec === null ? 0 : endSec;
+      ed.cues.splice(i + 1, 0, {
+        start: formatCueTime(base),
+        end: formatCueTime(base + 2),
+        text: "",
+      });
+      ed.dirty = true;
+      renderEditor();
+    });
+    addOp("删除", () => {
+      pushEditorUndo();
+      ed.cues.splice(i, 1);
+      ed.dirty = true;
+      renderEditor();
+    });
+    times.append(index, start, arrow, end, ops);
+    row.append(times, text);
+    list.appendChild(row);
+  }
+}
 async function openEditor(path) {
   if (state.editor.dirty && !(await showConfirmDialog("编辑器里有未保存的修改，确定放弃并打开其他字幕吗？", {
     title: "放弃未保存的修改",
@@ -1906,44 +2287,29 @@ async function openEditor(path) {
   }))) return;
   try {
     const view = await invoke("read_subtitle_file", { path });
-    state.editor = { path: view.path, format: view.format, dirty: false };
-    $("editor-title").textContent = `字幕预览 · ${fileName(view.path)}`;
+    state.editor = {
+      path: view.path,
+      format: view.format,
+      dirty: false,
+      undo: [],
+      page: 0,
+      pageSize: 200,
+      cues: view.cues.map((cue) => ({
+        start: formatCueTime(cue.start),
+        end: formatCueTime(cue.end),
+        text: cue.text,
+      })),
+    };
+    $("editor-title").textContent = "字幕预览 · " + fileName(view.path);
     $("editor-path").textContent = view.path;
-    $("editor-status").textContent = `共 ${view.cues.length} 条，改完点保存写回原文件。`;
-    const list = $("editor-list");
-    list.innerHTML = "";
-    view.cues.forEach((cue, i) => {
-      const row = document.createElement("div");
-      row.className = "cue-row";
-      const times = document.createElement("div");
-      times.className = "cue-times";
-      const index = document.createElement("span");
-      index.className = "cue-index";
-      index.textContent = `#${i + 1}`;
-      const start = document.createElement("input");
-      start.className = "cue-time cue-start";
-      start.value = formatCueTime(cue.start);
-      const arrow = document.createElement("span");
-      arrow.textContent = "→";
-      const end = document.createElement("input");
-      end.className = "cue-time cue-end";
-      end.value = formatCueTime(cue.end);
-      times.append(index, start, arrow, end);
-      const text = document.createElement("textarea");
-      text.className = "cue-text";
-      text.rows = Math.max(1, cue.text.split("\n").length);
-      text.value = cue.text;
-      for (const el of [start, end, text]) {
-        el.addEventListener("input", () => { state.editor.dirty = true; });
-      }
-      row.append(times, text);
-      list.appendChild(row);
-    });
+    $("editor-status").textContent =
+      "共 " + view.cues.length + " 条，可直接改时间/文本，或批量平移、拆分合并；保存时原文件会备份为 .bak。";
+    renderEditor();
     $("editor").classList.remove("hidden");
     $("editor-scrim").classList.remove("hidden");
   } catch (err) {
-    log(`打开字幕预览失败：${err}`, "error");
-    showToast(`打开字幕预览失败：${err}`, "error");
+    log("打开字幕预览失败：" + err, "error");
+    showToast("打开字幕预览失败：" + err, "error");
   }
 }
 async function closeEditor() {
@@ -1957,31 +2323,117 @@ async function closeEditor() {
 }
 $("editor-close").addEventListener("click", closeEditor);
 $("editor-scrim").addEventListener("click", closeEditor);
+$("editor-undo").addEventListener("click", undoEditor);
+$("editor-shift-apply").addEventListener("click", () => {
+  const ed = state.editor;
+  const seconds = Number($("editor-shift-seconds").value);
+  if (!Number.isFinite(seconds) || seconds === 0) {
+    showToast("请输入要平移的秒数", "info");
+    return;
+  }
+  let minStart = Infinity;
+  for (const cue of ed.cues) {
+    const s = parseCueTime(cue.start);
+    if (s !== null) minStart = Math.min(minStart, s);
+  }
+  if (!Number.isFinite(minStart)) {
+    showToast("没有可解析的时间", "error");
+    return;
+  }
+  const shift = minStart + seconds < 0 ? -minStart : seconds;
+  pushEditorUndo();
+  let touched = 0;
+  for (const cue of ed.cues) {
+    const s = parseCueTime(cue.start);
+    const e = parseCueTime(cue.end);
+    if (s === null || e === null) continue;
+    cue.start = formatCueTime(s + shift);
+    cue.end = formatCueTime(e + shift);
+    touched += 1;
+  }
+  ed.dirty = true;
+  renderEditor();
+  $("editor-status").textContent = "已整体平移 " + shift.toFixed(1) + " 秒（" + touched + " 条）。";
+});
+$("editor-replace-all").addEventListener("click", () => {
+  const ed = state.editor;
+  const search = $("editor-search").value;
+  const replacement = $("editor-replace").value;
+  if (!search) {
+    showToast("请输入要查找的文本", "info");
+    return;
+  }
+  let count = 0;
+  const matched = [];
+  for (const cue of ed.cues) {
+    if (!cue.text.includes(search)) continue;
+    count += cue.text.split(search).length - 1;
+    matched.push(cue);
+  }
+  if (!count) {
+    showToast("没有找到匹配文本", "info");
+    return;
+  }
+  pushEditorUndo();
+  for (const cue of matched) {
+    cue.text = cue.text.split(search).join(replacement);
+  }
+  ed.dirty = true;
+  renderEditor();
+  $("editor-status").textContent = "已替换 " + count + " 处。";
+});
+$("editor-page-prev").addEventListener("click", () => {
+  const ed = state.editor;
+  if (ed.page > 0) {
+    ed.page -= 1;
+    renderEditor();
+  }
+});
+$("editor-page-next").addEventListener("click", () => {
+  const ed = state.editor;
+  const pages = Math.max(1, Math.ceil(ed.cues.length / (ed.pageSize || 200)));
+  if (ed.page < pages - 1) {
+    ed.page += 1;
+    renderEditor();
+  }
+});
 window.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || $("confirm-dialog").open) return;
   if (document.querySelector(".nselect.open")) return;
   if (!$("editor").classList.contains("hidden")) closeEditor();
 });
+window.addEventListener("keydown", (event) => {
+  if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "z") return;
+  if ($("editor").classList.contains("hidden")) return;
+  const tag = ((event.target && event.target.tagName) || "").toLowerCase();
+  if (tag === "input" || tag === "textarea") return;
+  event.preventDefault();
+  undoEditor();
+});
 $("editor-save").addEventListener("click", async () => {
+  const ed = state.editor;
   const cues = [];
-  for (const row of $("editor-list").querySelectorAll(".cue-row")) {
-    const start = parseCueTime(row.querySelector(".cue-start").value);
-    const end = parseCueTime(row.querySelector(".cue-end").value);
-    const text = row.querySelector(".cue-text").value;
+  for (let i = 0; i < ed.cues.length; i++) {
+    const cue = ed.cues[i];
+    const start = parseCueTime(cue.start);
+    const end = parseCueTime(cue.end);
     if (start === null || end === null || end <= start) {
-      $("editor-status").textContent = "有一条字幕的时间格式不对（应为 00:00:01,000），请修正后再保存。";
+      ed.page = Math.floor(i / (ed.pageSize || 200));
+      renderEditor();
+      $("editor-status").textContent =
+        "第 " + (i + 1) + " 条字幕的时间格式不对（应为 00:00:01,000 且结束大于开始），请修正后再保存。";
       return;
     }
-    cues.push({ start, end, text });
+    cues.push({ start, end, text: cue.text });
   }
   try {
-    await invoke("save_subtitle_file", { path: state.editor.path, cues });
-    state.editor.dirty = false;
-    $("editor-status").textContent = "已保存到原字幕文件。";
+    await invoke("save_subtitle_file", { path: ed.path, cues });
+    ed.dirty = false;
+    $("editor-status").textContent = "已保存到原字幕文件（原文件备份为 .bak）。";
     showToast("字幕修改已保存", "success");
   } catch (err) {
-    $("editor-status").textContent = `保存失败：${err}`;
-    showToast(`保存失败：${err}`, "error");
+    $("editor-status").textContent = "保存失败：" + err;
+    showToast("保存失败：" + err, "error");
   }
 });
 
@@ -2081,6 +2533,7 @@ function handleTranscriptionEvent(data) {
       item.li.classList.remove("running");
       item.li.classList.add("error");
       item.badge.textContent = "失败";
+      setItemError(item, data.message);
       renderItemActions(item);
     }
     setStatus(feature, `生成失败：${data.message}`);
@@ -2127,6 +2580,24 @@ function handleTranscriptionEvent(data) {
       setProgress(feature, 0);
     }
   }
+}
+
+async function initCloseGuard() {
+  const win = getCurrentWindow();
+  let closing = false;
+  await win.onCloseRequested(async (event) => {
+    if (closing) return;
+    if (!hasActiveWork()) return;
+    event.preventDefault();
+    const ok = await showConfirmDialog(
+      "还有任务正在运行或排队，退出会中断它们，确定退出吗？",
+      { title: "退出应用", confirmText: "仍然退出", danger: true }
+    );
+    if (ok) {
+      closing = true;
+      await invoke("close_main_window");
+    }
+  });
 }
 
 async function initEvents() {
@@ -2197,22 +2668,57 @@ async function initEvents() {
       log(`打开日志文件夹失败：${err}`, "error");
     }
   });
+  $("copy-logs").addEventListener("click", () => {
+    copyText(formatLogsForExport() || "（暂无日志）", "日志已复制");
+  });
+  $("export-diagnostics").addEventListener("click", async () => {
+    try {
+      const path = await invoke("export_diagnostics", { logText: formatLogsForExport() });
+      if (path) {
+        log("诊断信息已导出：" + path, "info");
+        showToast("诊断包已导出", "success");
+      }
+    } catch (err) {
+      log("导出诊断包失败：" + err, "error");
+      showToast("导出诊断包失败：" + err, "error");
+    }
+  });
+  $("idle-unload").value = String(state.idleUnloadMinutes || 0);
+  $("idle-unload").addEventListener("change", (e) => {
+    const minutes = Math.max(0, Math.round(Number(e.target.value) || 0));
+    state.idleUnloadMinutes = [0, 10, 30, 60].includes(minutes) ? minutes : 0;
+    saveUiPrefs();
+    scheduleIdleUnload();
+  });
+  $("release-model-button").addEventListener("click", async () => {
+    try {
+      const released = await invoke("release_model");
+      showToast(released ? "模型显存已释放" : "模型当前未加载", released ? "success" : "info");
+    } catch (err) {
+      log("释放模型显存失败：" + err, "error");
+      showToast("释放模型显存失败：" + err, "error");
+    }
+  });
   selectMode("f2", state.ui.f2_mode || "bilingual");
   selectMode("f3", state.ui.f3_mode || "bilingual");
   selectMode("settings", "bilingual");
   selectOrder("original_first");
   applyRecognitionSettings(state.recognition);
   await initEvents();
+  await initCloseGuard();
   try {
     const gpu = await invoke("get_gpu_info");
     if (gpu) {
       state.gpuAvailable = true;
+      state.gpuInfo = gpu;
       setDot("gpu-dot", "ok");
-      const shortGpu = gpu
-        .replace(/^NVIDIA GeForce\s+/i, "")
-        .replace(/（显存\s*([^）]+)）/, " · $1");
-      $("nav-gpu").textContent = `显卡：${shortGpu}`;
-      $("settings-gpu").textContent = gpu;
+      const totalGb = (gpu.total_mib / 1024).toFixed(gpu.total_mib >= 10240 ? 0 : 1).replace(/\.0$/, "");
+      const freeGb = (gpu.free_mib / 1024).toFixed(1).replace(/\.0$/, "");
+      const shortGpu = gpu.name.replace(/^NVIDIA GeForce\s+/i, "");
+      $("nav-gpu").textContent = `显卡：${shortGpu} · ${totalGb} GB`;
+      $("nav-gpu").title = `${gpu.name}：可用 ${freeGb} GB / 共 ${totalGb} GB`;
+      const lowVram = gpu.free_mib < 4096 ? "（可用显存不足 4 GB，可能影响模型加载）" : "";
+      $("settings-gpu").textContent = `${gpu.name}（显存 ${totalGb} GB，可用 ${freeGb} GB）${lowVram}`;
     } else {
       state.gpuAvailable = false;
       setDot("gpu-dot", "warn");
@@ -2236,8 +2742,12 @@ async function initEvents() {
   }
   state.prefsReady = true;
   const ready = await refreshSetup();
-  if (ready) showPage("f1");
-  else showSettings("model");
+  if (ready) {
+    showPage("f1");
+    await restorePendingQueue();
+  } else {
+    showSettings("model");
+  }
   log(
     `界面就绪：模型=${state.modelReady ? (state.modelDescription || "已配置") : "未配置"}；` +
     `运行组件=${state.runtime ? `ffmpeg=${state.runtime.ffmpegReady ? "就绪" : "缺失"}，llama=${state.runtime.llamaReady ? "就绪" : "缺失"}，角色分离=${state.runtime.diarizerReady ? "就绪" : "缺失"}` : "未知"}；` +
