@@ -28,9 +28,9 @@ const PROVIDER_NAMES = {
   opencode: "OpenCode Go", custom: "自定义",
 };
 const PROVIDER_DEFAULT_MODELS = {
-  openai: "gpt-4o-mini",
-  gemini: "gemini-2.5-flash",
-  deepseek: "deepseek-chat",
+  openai: "gpt-6-luna",
+  gemini: "gemini-3.5-flash-lite",
+  deepseek: "deepseek-flash",
   opencode: "deepseek-v4.1-flash",
   custom: "",
 };
@@ -1079,11 +1079,21 @@ function normalizeTranslationModels(models) {
   const list = Array.isArray(models) ? models.map((model) => String(model || "").trim()).filter(Boolean) : [];
   return [...new Set(list)];
 }
+function recommendedTranslationModel(provider) {
+  return PROVIDER_DEFAULT_MODELS[provider] || "";
+}
+function knownTranslationModels() {
+  const ids = new Set(Object.values(PROVIDER_DEFAULT_MODELS).filter(Boolean));
+  // Previous defaults, so switching providers still replaces them.
+  for (const old of ["gpt-4o-mini", "gemini-2.5-flash", "deepseek-chat"]) ids.add(old);
+  return ids;
+}
 function availableTranslationModels() {
   const configured = state.translation ? normalizeTranslationModels(state.translation.models) : [];
-  if (configured.length) return configured;
-  const fallback = state.translation && state.translation.model ? String(state.translation.model).trim() : "";
-  return fallback ? [fallback] : [];
+  const current = state.translation && state.translation.model ? String(state.translation.model).trim() : "";
+  const models = [...configured];
+  if (current && !models.includes(current)) models.unshift(current);
+  return models;
 }
 function refreshFeatureModelSelects() {
   const models = availableTranslationModels();
@@ -1231,12 +1241,16 @@ $("provider").addEventListener("change", (e) => {
   const provider = e.target.value;
   $("base-url-row").classList.toggle("hidden", provider !== "custom");
   const modelInput = $("translation-model");
-  const knownDefaults = Object.values(PROVIDER_DEFAULT_MODELS);
-  if (!modelInput.value.trim() || knownDefaults.includes(modelInput.value.trim())) {
-    modelInput.value = PROVIDER_DEFAULT_MODELS[provider] || "";
+  const knownDefaults = knownTranslationModels();
+  if (!modelInput.value.trim() || knownDefaults.has(modelInput.value.trim())) {
+    modelInput.value = recommendedTranslationModel(provider);
   }
   state.fetchedModels = [];
-  if (state.translation) state.translation.models = [];
+  if (state.translation) {
+    state.translation.provider = provider;
+    state.translation.model = modelInput.value.trim();
+    state.translation.models = [];
+  }
   $("model-check-list").innerHTML = "";
   $("api-key-status").textContent =
     "切换服务后请确认 API Key 对应当前服务，填好后点保存。";
@@ -1267,7 +1281,11 @@ async function fetchTranslationModels() {
     const current = $("translation-model").value.trim();
     if (!selected.length) {
       if (current && models.some((m) => m.id === current)) selected = [current];
-      else if (models.length) selected = [models[0].id];
+      else {
+        const preferred = recommendedTranslationModel(settings.provider);
+        if (preferred && models.some((m) => m.id === preferred)) selected = [preferred];
+        else if (models.length) selected = [models[0].id];
+      }
     }
     if (selected.length && !selected.includes($("translation-model").value.trim())) {
       $("translation-model").value = selected[0];

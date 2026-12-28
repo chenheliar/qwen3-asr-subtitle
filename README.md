@@ -110,7 +110,7 @@
 ### 翻译服务
 
 - **服务商**：OpenAI、Gemini、DeepSeek、OpenCode Go、自定义（OpenAI 兼容接口，自定义接口地址必须为 HTTPS，本地 `http://localhost` / `http://127.0.0.1` 可用）。
-- **默认模型**：可手动填写，也可点「获取模型」拉取列表并勾选多个模型，然后在「视频生成翻译字幕」和「字幕翻译」页面分别选择使用的模型。
+- **默认模型**：按服务商预选一个高性价比的翻译模型（OpenAI 为 `gpt-6-luna`，Gemini 为 `gemini-3.5-flash-lite`，DeepSeek 为 `deepseek-flash`，OpenCode Go 为 `deepseek-v4.1-flash`），也可以手动填写其他模型。需要更多选择时点「获取可用模型」，勾选后可分别在「视频生成翻译字幕」和「字幕翻译」页面选择。
 - **API Key**：保存在 Windows 凭据管理器；「清除 Key」只删除当前服务商保存的 Key。
 - **测试连接**：用当前服务商、模型和 Key 发送一条测试翻译，验证配置是否正确。
 
