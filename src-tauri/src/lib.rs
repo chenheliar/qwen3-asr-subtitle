@@ -9,6 +9,7 @@ mod components;
 mod config;
 mod diarize;
 mod llama;
+mod model_download;
 mod pipeline;
 mod subtitle;
 mod translate;
@@ -54,6 +55,8 @@ struct AppState {
     /// Recent backend log entries so the UI can show logs emitted before
     /// its event listener was ready.
     log_history: Mutex<Vec<LogHistoryEntry>>,
+    /// Recognition-model download in flight; blocks new jobs and model swaps.
+    model_downloading: AtomicBool,
 }
 
 #[derive(Clone, Serialize)]
@@ -103,6 +106,21 @@ impl Drop for JobGuard {
     }
 }
 
+/// Clears the recognition-model download flag on every exit path, including
+/// a panic in the download worker.
+struct ModelDownloadGuard {
+    app: AppHandle,
+}
+
+impl Drop for ModelDownloadGuard {
+    fn drop(&mut self) {
+        self.app
+            .state::<AppState>()
+            .model_downloading
+            .store(false, Ordering::SeqCst);
+    }
+}
+
 fn jobs_active(state: &AppState) -> bool {
     !state.jobs.lock().unwrap().is_empty()
 }
@@ -112,6 +130,11 @@ fn register_job(state: &AppState, job_id: &str) -> Result<Arc<AtomicBool>, Strin
         return Err("缺少任务 ID。".to_string());
     }
     let mut jobs = state.jobs.lock().unwrap();
+    // Checked while holding `jobs`; `download_model` sets the flag before it
+    // inspects `jobs`, so a job cannot slip in during a model download.
+    if state.model_downloading.load(Ordering::SeqCst) {
+        return Err("识别模型正在下载，请等下载完成后再开始任务。".to_string());
+    }
     if jobs.contains_key(job_id) {
         return Err("任务 ID 重复。".to_string());
     }
@@ -168,10 +191,29 @@ fn model_busy_result() -> ModelPickResult {
     }
 }
 
+fn model_download_busy_result() -> ModelPickResult {
+    ModelPickResult {
+        ok: false,
+        message: "识别模型正在下载，请等下载完成后再更换模型。".to_string(),
+        asr_model_path: None,
+    }
+}
+
 fn app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_local_data_dir()
         .map_err(|e| format!("无法定位应用数据目录：{e}"))
+}
+
+/// Application install directory: the folder holding the executable. The
+/// downloaded recognition model lives in its `models` subfolder so it travels
+/// with the install directory and is easy to find/clean up.
+fn install_dir() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("无法定位应用可执行文件：{e}"))?;
+    exe.parent()
+        .map(|p| p.to_path_buf())
+        .ok_or_else(|| "无法定位应用安装目录。".to_string())
 }
 
 fn log_level_rank(level: &str) -> u8 {
@@ -547,6 +589,9 @@ async fn pick_model_folder(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<ModelPickResult>, String> {
+    if state.model_downloading.load(Ordering::SeqCst) {
+        return Ok(Some(model_download_busy_result()));
+    }
     if jobs_active(&state) {
         return Ok(Some(model_busy_result()));
     }
@@ -558,6 +603,9 @@ async fn pick_model_folder(
         return Ok(None);
     };
     // A job may have started while the folder dialog was open.
+    if state.model_downloading.load(Ordering::SeqCst) {
+        return Ok(Some(model_download_busy_result()));
+    }
     if jobs_active(&state) {
         return Ok(Some(model_busy_result()));
     }
@@ -592,6 +640,103 @@ async fn pick_model_folder(
             }))
         }
     }
+}
+
+/// Download the Qwen3-ASR Q8_0 recognition model (main GGUF + mmproj) from
+/// ModelScope, verify both files, then configure and preload the new model.
+///
+/// Progress is emitted as `model-download-progress`; the command resolves only
+/// after both files are installed (or rejects with a user-facing reason).
+/// While the download runs, new jobs and manual model-folder changes are refused.
+#[tauri::command]
+async fn download_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<(), String> {
+    let force = force.unwrap_or(false);
+    if jobs_active(&state) {
+        return Err("有任务正在运行，请等任务结束后再下载或更换模型。".to_string());
+    }
+    if state.model_downloading.swap(true, Ordering::SeqCst) {
+        return Err("已有模型下载任务进行中，请等待完成。".to_string());
+    }
+    // Re-check after claiming the flag; `register_job` checks the flag while
+    // holding the jobs lock, so the two orders cannot both succeed.
+    if jobs_active(&state) {
+        state.model_downloading.store(false, Ordering::SeqCst);
+        return Err("有任务正在运行，请等任务结束后再下载或更换模型。".to_string());
+    }
+    let guard = ModelDownloadGuard { app: app.clone() };
+    let data_dir = app_data_dir(&app)?;
+    // Release the resident model first: an old llama-server still mapping the
+    // GGUFs in the target folder can make the later replace fail on Windows.
+    // Jobs and manual model changes are blocked while downloading; bump the
+    // generation so any earlier warm-up no longer owns the status line.
+    state.warmup_generation.fetch_add(1, Ordering::SeqCst);
+    *state.llama.lock().unwrap() = None;
+    set_model_status(&app, "unloaded");
+    let task_install_dir = install_dir()?;
+    let progress_app = app.clone();
+    log_event(
+        &app,
+        "info",
+        if force {
+            "开始从 ModelScope 重新下载识别模型（Qwen3-ASR-1.7B-GGUF Q8_0）。"
+        } else {
+            "开始从 ModelScope 下载识别模型（Qwen3-ASR-1.7B-GGUF Q8_0）。"
+        },
+    );
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        model_download::download_model(&task_install_dir, force, &mut |progress| {
+            let _ = progress_app.emit("model-download-progress", progress);
+        })
+    })
+    .await;
+    let dir = match result {
+        Ok(Ok(dir)) => dir,
+        Ok(Err(message)) => {
+            log_event(&app, "error", format!("识别模型下载失败：{message}"));
+            warm_up_model(&app);
+            return Err(message);
+        }
+        Err(e) => {
+            let message = format!("模型下载任务异常：{e}");
+            log_event(&app, "error", format!("识别模型下载失败：{message}"));
+            warm_up_model(&app);
+            return Err(message);
+        }
+    };
+    let source = match config::validate_model_dir(&dir) {
+        Ok(source) => source,
+        Err(e) => {
+            let message = format!("模型文件已下载，但校验模型目录失败：{e}");
+            log_event(&app, "error", format!("识别模型配置失败：{message}"));
+            warm_up_model(&app);
+            return Err(message);
+        }
+    };
+    let mut app_config = config::load_config(&data_dir);
+    app_config.model_path = Some(source.stored_path().to_string_lossy().into_owned());
+    if let Err(e) = config::save_config(&data_dir, &app_config) {
+        let message = format!("保存模型配置失败：{e}");
+        log_event(&app, "error", format!("识别模型配置失败：{message}"));
+        warm_up_model(&app);
+        return Err(message);
+    }
+    log_event(
+        &app,
+        "info",
+        if force {
+            format!("识别模型已重新下载并自动配置：{}", source.describe())
+        } else {
+            format!("识别模型已下载并自动配置：{}", source.describe())
+        },
+    );
+    state.f2_recognized.lock().unwrap().clear();
+    warm_up_model(&app);
+    drop(guard);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1052,9 +1197,10 @@ fn is_allowed_download_url(url: &str) -> bool {
     {
         return false;
     }
-    const ALLOWED: [&str; 5] = [
+    const ALLOWED: [&str; 6] = [
         "https://huggingface.co/",
         "https://modelscope.cn/",
+        "https://www.modelscope.cn/",
         "https://www.nvidia.com/",
         "https://www.nvidia.cn/",
         "https://github.com/chenheliar/qwen3-asr-subtitle/releases/",
@@ -2357,6 +2503,11 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .manage(AppState::default())
         .setup(|app| {
+            // A forced exit during a model download leaves the staging folder
+            // behind; clear it on startup (there is no download yet).
+            if let Ok(dir) = install_dir() {
+                model_download::cleanup_staging(&dir);
+            }
             // Keep the model resident from startup until exit.
             warm_up_model(app.handle());
             Ok(())
@@ -2364,6 +2515,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_setup_state,
             pick_model_folder,
+            download_model,
             get_translation_settings,
             save_translation_settings,
             clear_api_key,
@@ -2461,6 +2613,9 @@ mod download_url_tests {
         ));
         assert!(super::is_allowed_download_url(
             "https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B"
+        ));
+        assert!(super::is_allowed_download_url(
+            "https://www.modelscope.cn/models/ggml-org/Qwen3-ASR-1.7B-GGUF"
         ));
         assert!(super::is_allowed_download_url(
             "https://www.nvidia.com/en-us/drivers/"

@@ -73,6 +73,7 @@ const state = {
   components: null,
   componentBusy: null,
   componentProgress: 0,
+  modelDownload: { busy: false, started: false, progress: 0, statusText: "" },
   cudaHintAction: "driver",
   mode: { f2: "bilingual", f3: "bilingual", settings: "bilingual" },
   burn: { preset: "classic", fontSize: 48, color: "" },
@@ -470,6 +471,13 @@ function formatEta(seconds) {
   const s = total % 60;
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
+function formatFileSize(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2).replace(/\.?0+$/, "")} GB`;
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1).replace(/\.?0+$/, "")} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${n} B`;
+}
 function etaText(job, percent) {
   if (!job || !job.startedAt || percent < 3 || percent >= 100) return "";
   const elapsed = (Date.now() - job.startedAt) / 1000;
@@ -528,26 +536,21 @@ function refreshModelStatus() {
   $("nav-model").textContent = modelStatusText();
   const status = state.modelStatus;
   setDot("model-dot", status === "resident" ? "ok" : status === "loading" ? "info" : status.startsWith("error:") ? "error" : "warn");
-  updateDownloadHints();
-  if (state.modelStatus.startsWith("error:")) {
-    $("model-status").textContent =
-      `模型预加载失败：${state.modelStatus.slice(6)} 生成字幕时会重试。`;
-  } else if (status === "unloaded") {
-    $("model-status").textContent = "模型显存已释放，下次开始任务时会自动重新加载。";
+  const statusEl = $("model-status");
+  if (statusEl) {
+    if (status.startsWith("error:")) {
+      statusEl.textContent =
+        `模型预加载失败：${status.slice(6)} 生成字幕时会重试。`;
+    } else if (status === "unloaded" && state.modelReady) {
+      statusEl.textContent = "模型显存已释放，下次开始任务时会自动重新加载。";
+    } else {
+      statusEl.textContent = "";
+    }
   }
+  updateModelDownloadUI();
   scheduleIdleUnload();
 }
 function updateDownloadHints() {
-  const modelHint = $("model-missing-hint");
-  if (modelHint) {
-    const missing = !state.modelReady;
-    modelHint.classList.toggle("hidden", !missing);
-    if (missing) {
-      $("model-missing-title").textContent = state.modelPath
-        ? "找不到有效的模型文件"
-        : "还没有可用的识别模型";
-    }
-  }
   const cudaHint = $("cuda-missing-hint");
   if (cudaHint) {
     let show = false;
@@ -670,6 +673,148 @@ async function openExternal(url) {
   }
 }
 
+function updateModelDownloadUI() {
+  const dl = state.modelDownload;
+  const busy = dl.busy;
+  const ready = Boolean(state.modelReady);
+  const hasPath = Boolean(state.modelPath);
+  const busyLabel = dl.progress > 0 ? `下载中 ${dl.progress}%` : "下载中…";
+
+  let badgeKind = "warn";
+  let badgeText = "未安装";
+  if (busy) {
+    badgeKind = "info";
+    badgeText = dl.progress > 0 ? `下载中 ${dl.progress}%` : "正在准备…";
+  } else if (ready) {
+    if (state.modelStatus === "loading") {
+      badgeKind = "info";
+      badgeText = "加载中…";
+    } else if (state.modelStatus.startsWith("error:")) {
+      badgeKind = "error";
+      badgeText = "加载失败";
+    } else {
+      badgeKind = "ok";
+      badgeText = "已就绪";
+    }
+  }
+  const badge = $("model-badge");
+  if (badge) badge.dataset.kind = badgeKind;
+  setDot("model-badge-dot", badgeKind);
+  const badgeTextEl = $("model-badge-text");
+  if (badgeTextEl) badgeTextEl.textContent = badgeText;
+
+  const setup = $("model-setup-empty");
+  if (setup) setup.classList.toggle("hidden", ready);
+  if (!ready) {
+    const message = $("model-setup-message");
+    if (message) {
+      message.textContent = hasPath
+        ? "当前配置的文件夹里没有找到有效的主模型和 mmproj 文件。请重新下载，或选择包含这两个文件的文件夹。"
+        : "还没有可用的识别模型。下载后会自动校验、保存到程序目录并启用，无需再手动选择。";
+    }
+    const btn = $("download-model-button");
+    if (btn) {
+      btn.textContent = busy
+        ? busyLabel
+        : hasPath
+          ? "重新下载模型（约 2.4 GB）"
+          : "下载 GGUF 模型（约 2.4 GB）";
+    }
+  }
+
+  for (const id of [
+    "download-model-button",
+    "pick-model-button",
+    "open-model-folder",
+    "change-model-button",
+    "redownload-model-button",
+  ]) {
+    const btn = $(id);
+    if (btn) btn.disabled = busy;
+  }
+  const redownload = $("redownload-model-button");
+  if (redownload) redownload.textContent = busy ? busyLabel : "重新下载模型…";
+
+  const folderField = $("model-folder-field");
+  if (folderField) folderField.classList.toggle("hidden", !(ready || hasPath));
+  for (const id of ["model-current-field", "model-release-field", "model-ready-actions"]) {
+    const el = $(id);
+    if (el) el.classList.toggle("hidden", !ready);
+  }
+
+  const box = $("model-download-progress");
+  if (box) {
+    box.classList.toggle("hidden", !busy && !dl.statusText);
+    box.classList.toggle("is-error", !busy && Boolean(dl.statusText));
+  }
+  const fill = $("model-download-fill");
+  if (fill) fill.style.width = `${dl.progress}%`;
+  const status = $("model-download-status");
+  if (status) status.textContent = dl.statusText || "";
+}
+
+async function startModelDownload(force = false) {
+  const dl = state.modelDownload;
+  if (dl.busy) {
+    showToast("已有模型下载任务进行中，请等待完成", "info");
+    return;
+  }
+  if (hasActiveWork()) {
+    showToast("有任务正在运行，请等任务结束后再下载模型", "info");
+    return;
+  }
+  if (force) {
+    const ok = await showConfirmDialog(
+      "将重新下载约 2.4 GB 的识别模型到程序目录，并替换当前模型。下载期间不能开始新任务或更换模型，需要一定时间，确定继续吗？",
+      { title: "重新下载识别模型", confirmText: "重新下载" }
+    );
+    if (!ok) return;
+    if (dl.busy || hasActiveWork()) {
+      showToast("当前有任务正在运行或下载，请稍后再试", "info");
+      return;
+    }
+  }
+  const hadModel = Boolean(state.modelReady);
+  dl.busy = true;
+  dl.started = false;
+  dl.progress = 0;
+  dl.statusText = force ? "正在准备重新下载模型…" : "正在检查本地模型并准备下载…";
+  updateModelDownloadUI();
+  log(force ? "开始重新下载识别模型…" : "开始从 ModelScope 下载识别模型…", "info");
+  let succeeded = false;
+  try {
+    await invoke("download_model", { force: Boolean(force) });
+    succeeded = true;
+  } catch (err) {
+    const message = String(err || "未知错误");
+    log(`识别模型下载失败：${message}`, "error");
+    showToast("识别模型下载失败：" + message.split("\n")[0], "error");
+    let prefix = "下载失败：\n";
+    if (dl.started) {
+      prefix = hadModel
+        ? "重新下载失败（已清理临时文件，当前模型保持不变）：\n"
+        : "下载失败（已清理临时文件，可再次点击下载从头重试）：\n";
+    }
+    dl.statusText = prefix + message;
+  } finally {
+    dl.busy = false;
+    dl.progress = 0;
+    updateModelDownloadUI();
+    updateDownloadHints();
+  }
+  if (succeeded) {
+    dl.statusText = "";
+    updateModelDownloadUI();
+    log(force ? "识别模型重新下载完成并已自动配置" : "识别模型下载完成并已自动配置", "info");
+    showToast(force ? "识别模型已重新下载并配置" : "识别模型下载完成，已自动配置", "success");
+    try {
+      await refreshSetup();
+    } catch (err) {
+      log(`识别模型下载完成，但刷新界面状态失败：${err}`, "warn");
+    }
+  }
+}
+
 async function refreshSetup() {
   const info = await invoke("get_setup_state");
   state.modelReady = info.model_ready;
@@ -685,33 +830,24 @@ async function refreshSetup() {
     diarizerReady: Boolean(info.diarizer_ready),
   };
   if (info.model_status) state.modelStatus = info.model_status;
-  $("model-path").textContent = info.model_path || "尚未配置";
+  $("model-path").textContent = info.model_path || "";
   $("model-description").textContent =
-    info.model_description || (info.model_path ? "找不到模型文件，请重新选择" : "未配置");
+    info.model_description || (info.model_path ? "模型文件缺失或无效" : "未配置");
   refreshModelStatus();
   updateComponentUI();
   updateDownloadHints();
   if (!state.runtime.ffmpegReady || !state.runtime.llamaReady) {
     $("model-status").textContent = "安装包缺少运行组件，请重新安装应用。";
-  } else if (info.model_ready && !state.modelStatus.startsWith("error:")) {
-    $("model-status").textContent = state.components.cudaReady
-      ? (state.gpuAvailable === false
-        ? "未检测到可用的 NVIDIA 显卡，将使用 CPU 识别。"
-        : "模型文件已配置好，任务开始时会使用显卡加速；可在下方「可选组件」管理组件。")
-      : "模型文件已配置好；未安装 CUDA 加速组件，将使用 CPU 识别。";
-  } else if (!info.model_ready) {
-    $("model-status").textContent = info.model_path
-      ? "找不到有效的模型文件，请重新选择模型文件夹，或从上方下载。"
-      : "还没有可用的识别模型，请先从上方下载模型，再点击「选择…」。";
   }
   return info.model_ready;
 }
 
-$("pick-model-button").addEventListener("click", async () => {
+async function pickModelFolder() {
   try {
     const result = await invoke("pick_model_folder");
     if (!result) return;
     if (result.ok) {
+      state.modelDownload.statusText = "";
       log(`模型已配置：${result.asr_model_path}`);
       await refreshSetup();
       showPage("f1");
@@ -721,9 +857,23 @@ $("pick-model-button").addEventListener("click", async () => {
   } catch (err) {
     $("model-status").textContent = `选择失败：${err}`;
   }
-});
+}
 
-$("open-gguf-download").addEventListener("click", () => openExternal("https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF"));
+async function openModelFolder() {
+  if (!state.modelPath) return;
+  try {
+    await invoke("open_folder", { path: state.modelPath });
+  } catch (err) {
+    showToast(`无法打开模型文件夹：${err}`, "error");
+  }
+}
+
+$("pick-model-button").addEventListener("click", pickModelFolder);
+$("change-model-button").addEventListener("click", pickModelFolder);
+$("open-model-folder").addEventListener("click", openModelFolder);
+$("open-gguf-download").addEventListener("click", () => openExternal("https://www.modelscope.cn/models/ggml-org/Qwen3-ASR-1.7B-GGUF"));
+$("download-model-button").addEventListener("click", () => startModelDownload(false));
+$("redownload-model-button").addEventListener("click", () => startModelDownload(true));
 $("open-nvidia-driver").addEventListener("click", () => {
   if (state.cudaHintAction === "download") installComponent("cuda", "download");
   else openExternal("https://www.nvidia.com/en-us/drivers/");
@@ -2089,7 +2239,7 @@ function clearFeatureList(feature) {
 // ------------------------------------------------------------- add files ----
 function requireModel(feature) {
   if (state.modelReady) return true;
-  setStatus(feature, "还没配置识别模型，先去设置里选择模型文件夹。");
+  setStatus(feature, "还没配置识别模型，先去设置里下载或选择模型文件夹。");
   showSettings("model");
   return false;
 }
@@ -2738,6 +2888,20 @@ async function initEvents() {
     if (total > 0) state.componentProgress = Math.min(100, Math.round((done / total) * 100));
     updateComponentUI();
     updateDownloadHints();
+  });
+  await listen("model-download-progress", (event) => {
+    const p = event.payload || {};
+    const dl = state.modelDownload;
+    if (!dl.busy) return;
+    dl.started = true;
+    const received = Number(p.overall_received) || 0;
+    const total = Number(p.overall_total) || 0;
+    if (total > 0) dl.progress = Math.min(100, Math.round((received / total) * 100));
+    const file = p.file
+      ? ` · ${p.file}（${Number(p.file_index) || 1}/${Number(p.file_count) || 1}）`
+      : "";
+    dl.statusText = `正在从 ModelScope 下载${file}\n${formatFileSize(received)} / ${formatFileSize(total)}（${dl.progress}%）`;
+    updateModelDownloadUI();
   });
   await listen("app-log", (event) => {
     const payload = event.payload || {};

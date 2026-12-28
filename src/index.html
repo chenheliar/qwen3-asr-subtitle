@@ -443,16 +443,6 @@
           </div>
 
           <div id="settings-model">
-            <div class="notice hidden" id="model-missing-hint" role="status">
-              <span class="notice-icon"><svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg></span>
-              <div class="notice-body">
-                <strong id="model-missing-title">还没有可用的识别模型</strong>
-                <p>请先下载 Qwen3-ASR 模型，再回到这里点击「选择…」选中模型文件夹。GGUF 推荐下载 Qwen3-ASR-1.7B-Q8_0.gguf 和 mmproj-Qwen3-ASR-1.7B-Q8_0.gguf 两个文件，放在同一个文件夹。</p>
-                <div class="notice-actions">
-                  <button class="btn btn-primary" id="open-gguf-download" type="button">下载 GGUF 模型（Hugging Face）</button>
-                </div>
-              </div>
-            </div>
             <div class="notice notice-warning hidden" id="cuda-missing-hint" role="status">
               <span class="notice-icon"><svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg></span>
               <div class="notice-body">
@@ -470,29 +460,66 @@
                 <p id="runtime-missing-message">缺少内置组件，请重新安装应用。</p>
               </div>
             </div>
-            <section class="card settings-card">
-              <h3>识别模型</h3>
-              <p class="card-desc">应用和 ffmpeg 已内置；GGUF 识别模型需要单独下载。CUDA 显卡加速和角色分离为可选组件，可在下方按需下载。</p>
-              <div class="field">
-                <span class="field-label">模型文件夹</span>
-                <span class="field-value path-text" id="model-path">尚未配置</span>
-                <button class="btn" id="pick-model-button" type="button">选择…</button>
+            <section class="card settings-card model-card" id="model-card">
+              <div class="model-card-head">
+                <div class="model-card-heading">
+                  <h3>识别模型</h3>
+                  <p class="model-spec">Qwen3-ASR-1.7B Q8_0 · 主模型 + mmproj · 约 2.4 GB</p>
+                </div>
+                <span class="model-badge" id="model-badge" data-kind="warn" role="status" aria-live="polite">
+                  <span class="status-dot" id="model-badge-dot"></span>
+                  <span id="model-badge-text">检查中…</span>
+                </span>
               </div>
-              <div class="field">
+
+              <div class="model-setup" id="model-setup-empty">
+                <p class="model-setup-text" id="model-setup-message">还没有可用的识别模型。下载后会自动校验、保存到程序目录并启用，无需再手动选择。</p>
+                <div class="actions model-actions">
+                  <button class="btn btn-primary" id="download-model-button" type="button">下载 GGUF 模型（约 2.4 GB）</button>
+                  <button class="btn" id="pick-model-button" type="button">选择本地文件夹…</button>
+                </div>
+              </div>
+
+              <div class="model-download-box hidden" id="model-download-progress">
+                <div class="progress-track model-download-track"><div class="progress-fill" id="model-download-fill"></div></div>
+                <p class="status model-download-status" id="model-download-status" role="status" aria-live="polite"></p>
+              </div>
+
+              <div class="field hidden" id="model-folder-field">
+                <span class="field-label">模型文件夹</span>
+                <span class="field-value path-text" id="model-path"></span>
+              </div>
+              <div class="field hidden" id="model-current-field">
                 <span class="field-label">当前模型</span>
-                <span class="field-value" id="model-description">未配置</span>
+                <span class="field-value" id="model-description"></span>
               </div>
               <div class="field">
                 <span class="field-label">显卡</span>
                 <span class="field-value" id="settings-gpu">检测中…</span>
               </div>
-              <div class="field">
+              <div class="field hidden" id="model-release-field">
                 <span class="field-label">显存管理</span>
                 <button class="btn" id="release-model-button" type="button">立即释放模型显存</button>
                 <span class="field-hint">释放后不再占用显存，下次开始任务时会自动重新加载。</span>
               </div>
-              <p class="status" id="model-status"></p>
-              <p class="card-desc">只支持 GGUF 量化模型：包含主模型和 <code>mmproj</code> 两个 <code>.gguf</code> 文件（Q8_0 合计约 2.4 GB），放在同一文件夹即可。没有模型时上方会显示下载入口；下载后点击「选择…」选中模型文件夹或它的上一级。</p>
+
+              <div class="actions model-ready-actions hidden" id="model-ready-actions">
+                <button class="btn" id="open-model-folder" type="button">打开模型文件夹</button>
+                <button class="btn" id="change-model-button" type="button">更改模型文件夹…</button>
+                <button class="btn" id="redownload-model-button" type="button">重新下载模型…</button>
+              </div>
+
+              <p class="status model-card-status" id="model-status"></p>
+
+              <details class="log-details model-help" id="model-download-help">
+                <summary>下载说明</summary>
+                <ul class="model-help-list">
+                  <li>从 ModelScope 单源下载 Qwen3-ASR-1.7B Q8_0（主模型 + mmproj，约 2.4 GB），保存到程序所在目录的 <code>models\Qwen3-ASR-1.7B-GGUF</code>，完成后自动校验 SHA-256 并启用，无需再手动选择文件夹。仅支持包含主模型和 <code>mmproj</code> 两个 <code>.gguf</code> 文件的 GGUF 量化模型。</li>
+                  <li>不支持断点续传，也没有取消按钮：下载失败会清空已下载内容并从头重试；下载中可直接关闭应用中止，下次启动或点击下载时会自动清理临时文件。</li>
+                  <li>下载约需 150 KB/s 以上的持续速度，过慢或长时间无响应会超时失败。</li>
+                  <li>下载太慢或失败时，也可以<button class="link-btn" id="open-gguf-download" type="button">打开 ModelScope 页面</button>手动下载两个文件，放进同一文件夹后，点上方选择或更改模型文件夹的按钮即可。</li>
+                </ul>
+              </details>
             </section>
 
             <section class="card settings-card" id="optional-components-card">
