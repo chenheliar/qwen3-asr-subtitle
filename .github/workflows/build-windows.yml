@@ -95,15 +95,22 @@ jobs:
             $tag = "v" + $conf.version
           }
           Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+          $notes = "docs/release-notes/${tag}.md"
+          if (-not (Test-Path -LiteralPath $notes)) {
+            throw "Missing release notes file: $notes"
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "notes=$notes"
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: 视频字幕生成器 ${{ steps.release.outputs.tag }}
+          body_path: ${{ steps.release.outputs.notes }}
           files: |
             dist/*.exe
             dist/*.zip
             dist/SHA256SUMS.txt
-          generate_release_notes: true
+          fail_on_unmatched_files: true
           overwrite_files: true

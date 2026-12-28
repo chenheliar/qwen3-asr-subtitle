@@ -74,5 +74,5 @@
   },
   "identifier": "com.heliar.qwen3-asr-subtitle",
   "productName": "视频字幕生成器",
-  "version": "0.5.0"
+  "version": "0.5.1"
 }

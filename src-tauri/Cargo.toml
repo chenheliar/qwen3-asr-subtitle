@@ -1,6 +1,6 @@
 [package]
 name = "qwen3-asr-subtitle"
-version = "0.5.0"
+version = "0.5.1"
 description = "Drag-and-drop video subtitle generator powered by Qwen3-ASR (pure Rust)"
 authors = ["Heliar"]
 edition = "2021"

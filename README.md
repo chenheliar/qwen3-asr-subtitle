@@ -166,7 +166,9 @@
 
 ## 开发者：构建安装包
 
-GitHub Actions（`.github/workflows/build-windows.yml`）会在推送到 `main`、打 `v*` 标签或手动触发时自动生成 NSIS 安装包，并自动发布或更新当前版本（`src-tauri/tauri.conf.json` 里的 version，如 `v0.5.0`）的 GitHub Release；同一 Release 的 Assets 还会上传 CUDA 加速组件 ZIP、角色分离组件 ZIP 和 `SHA256SUMS.txt`。推送到 `main` 成功后，在 Releases 页面即可直接下载最新安装包和可选组件。
+GitHub Actions（`.github/workflows/build-windows.yml`）会在推送到 `main`、打 `v*` 标签或手动触发时自动生成 NSIS 安装包，并自动发布或更新当前版本（`src-tauri/tauri.conf.json` 里的 version，如 `v0.5.1`）的 GitHub Release；同一 Release 的 Assets 还会上传 CUDA 加速组件 ZIP、角色分离组件 ZIP 和 `SHA256SUMS.txt`（两个组件 ZIP 的 SHA-256）。推送到 `main` 成功后，在 Releases 页面即可直接下载最新安装包和可选组件。
+
+发布新版本时，把 `src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`（`qwen3-asr-subtitle` 包）和 `src-tauri/tauri.conf.json` 的版本号同步修改，并新增 `docs/release-notes/v<版本>.md`。工作流会按 `tauri.conf.json` 的 version 创建对应标签的 Release，并把该说明文件作为 Release 正文；说明文件缺失时发布会失败。
 
 本地构建步骤（Windows）：
 
@@ -179,13 +181,13 @@ powershell -ExecutionPolicy Bypass -File scripts/fetch-sherpa.ps1
 powershell -ExecutionPolicy Bypass -File scripts/package-components.ps1
 # 2. 生成图标（需要 Python 和 Node.js）
 python scripts/generate-icon.py
-npx --yes "@tauri-apps/cli@^2" icon src-tauri/icons/icon.png
+npx --yes "@tauri-apps/cli@2.13.1" icon src-tauri/icons/icon.png
 # 3. 检查并运行 Rust 单元测试
 node --check src/main.js
 node scripts/check-frontend.mjs
 cd src-tauri; cargo test --lib; cd ..
 # 4. 生成 NSIS 安装包
-npx --yes "@tauri-apps/cli@^2" build --bundles nsis
+npx --yes "@tauri-apps/cli@2.13.1" build --bundles nsis
 ```
 
 ## 项目结构
@@ -200,7 +202,9 @@ src-tauri/src/translate.rs 在线翻译：分批、重试、断点、术语表�
 src-tauri/src/llama.rs     llama.cpp 本地服务管理（CUDA 优先，CPU 回退）
 src-tauri/src/diarize.rs   角色分离（sherpa-onnx）
 src-tauri/src/components.rs 可选组件（CUDA / 角色分离）下载、校验与安装
+src-tauri/windows/          NSIS 安装器模板与安装钩子
 scripts/                   构建脚本（下载组件、打包可选组件、图标、前端静态检查）
+docs/release-notes/         各版本 GitHub Release 更新说明
 .github/workflows/         Windows 安装包自动构建
 ```
 
