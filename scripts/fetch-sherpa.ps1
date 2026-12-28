@@ -18,7 +18,8 @@ New-Item -ItemType Directory -Force -Path $dest | Out-Null
 function Get-PinnedFile([string]$Url, [string]$OutFile, [string]$Sha256) {
     if (-not (Test-Path $OutFile) -or ((Get-FileHash -Algorithm SHA256 -Path $OutFile).Hash.ToLower() -ne $Sha256)) {
         Write-Host "Downloading $Url ..."
-        Invoke-WebRequest -Uri $Url -OutFile $OutFile
+        curl.exe -L --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 600 -o $OutFile $Url
+        if ($LASTEXITCODE -ne 0) { throw "sherpa-onnx download failed" }
     }
     $actual = (Get-FileHash -Algorithm SHA256 -Path $OutFile).Hash.ToLower()
     if ($actual -ne $Sha256) {
