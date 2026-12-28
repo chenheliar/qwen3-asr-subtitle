@@ -170,7 +170,7 @@ GitHub Actions（`.github/workflows/build-windows.yml`）会在推送到 `main`�
 
 发布新版本时，把 `src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`（`qwen3-asr-subtitle` 包）和 `src-tauri/tauri.conf.json` 的版本号同步修改，并新增 `docs/release-notes/v<版本>.md`。工作流会按 `tauri.conf.json` 的 version 创建对应标签的 Release，并把该说明文件作为 Release 正文；说明文件缺失时发布会失败。
 
-本地构建步骤（Windows）：
+本地构建（Windows）：直接双击 `scripts\build.bat` 即可完成打包（会准备 ffmpeg / llama 运行组件、生成图标、检查前端、运行 Rust 单元测试并构建 NSIS 安装包）；开发调试双击 `scripts\dev.bat` 启动 `tauri dev`。需要手动控制步骤或生成 CUDA / 角色分离可选组件 ZIP 时，按下面的完整流程执行：
 
 ```powershell
 # 1. 准备打包用的运行组件（sherpa 脚本使用 Python 标准库解压压缩包）
@@ -203,7 +203,7 @@ src-tauri/src/llama.rs     llama.cpp 本地服务管理（CUDA 优先，CPU 回�
 src-tauri/src/diarize.rs   角色分离（sherpa-onnx）
 src-tauri/src/components.rs 可选组件（CUDA / 角色分离）下载、校验与安装
 src-tauri/windows/          NSIS 安装器模板与安装钩子
-scripts/                   构建脚本（下载组件、打包可选组件、图标、前端静态检查）
+scripts/                   构建脚本（build.bat / dev.bat、下载组件、打包可选组件、图标、前端静态检查）
 docs/release-notes/         各版本 GitHub Release 更新说明
 .github/workflows/         Windows 安装包自动构建
 ```
