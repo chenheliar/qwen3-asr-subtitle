@@ -35,6 +35,7 @@ pub struct UiSettings {
     pub burn_font_size: Option<u32>,
     pub burn_color: Option<String>,
     pub max_concurrency: usize,
+    pub log_level: Option<String>,
 }
 
 impl Default for UiSettings {
@@ -53,6 +54,7 @@ impl Default for UiSettings {
             burn_font_size: None,
             burn_color: None,
             max_concurrency: 1,
+            log_level: None,
         }
     }
 }
@@ -148,69 +150,29 @@ pub fn save_config(app_data_dir: &Path, config: &AppConfig) -> Result<(), String
     fs::write(config_file(app_data_dir), text).map_err(|e| e.to_string())
 }
 
-fn is_safetensors_dir(path: &Path) -> bool {
-    // The official Qwen3-ASR repos ship vocab.json + merges.txt +
-    // tokenizer_config.json instead of tokenizer.json; the latter is
-    // reconstructed on first load (see ensure_tokenizer_json).
-    let has_tokenizer = path.join("tokenizer.json").is_file()
-        || (path.join("vocab.json").is_file() && path.join("merges.txt").is_file());
-    if !path.join("config.json").is_file() || !has_tokenizer {
-        return false;
-    }
-    if path.join("model.safetensors").is_file() {
-        return true;
-    }
-    // Sharded safetensors checkpoints.
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            if entry
-                .path()
-                .extension()
-                .map(|ext| ext == "safetensors")
-                .unwrap_or(false)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Where the configured model lives and which engine runs it.
+/// Where the configured GGUF model lives.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ModelSource {
-    /// Full-precision safetensors folder, run by the pure-Rust engine.
-    Safetensors(PathBuf),
-    /// GGUF pair (main model + mmproj audio encoder, llama.cpp layout
-    /// such as ggml-org/Qwen3-ASR-1.7B-GGUF), run by bundled llama.cpp.
-    Gguf { model: PathBuf, mmproj: PathBuf },
+pub struct ModelSource {
+    pub model: PathBuf,
+    pub mmproj: PathBuf,
 }
 
 impl ModelSource {
     pub fn describe(&self) -> String {
-        match self {
-            ModelSource::Safetensors(path) => {
-                format!("全量模型：{}", path.display())
-            }
-            ModelSource::Gguf { model, .. } => {
-                let name = model
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                format!("GGUF 量化模型：{name}")
-            }
-        }
+        let name = self
+            .model
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        format!("GGUF 量化模型：{name}")
     }
 
-    /// The path stored in config (folder for both kinds).
+    /// The folder stored in config.
     pub fn stored_path(&self) -> PathBuf {
-        match self {
-            ModelSource::Safetensors(path) => path.clone(),
-            ModelSource::Gguf { model, .. } => model
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| model.clone()),
-        }
+        self.model
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.model.clone())
     }
 }
 
@@ -244,14 +206,14 @@ fn find_gguf_pair(dir: &Path) -> Option<ModelSource> {
         let model = models.iter().find(|p| file_name(p).contains(quant));
         let mmproj = mmprojs.iter().find(|p| file_name(p).contains(quant));
         if let (Some(model), Some(mmproj)) = (model, mmproj) {
-            return Some(ModelSource::Gguf {
+            return Some(ModelSource {
                 model: (*model).clone(),
                 mmproj: (*mmproj).clone(),
             });
         }
     }
     if let (Some(model), Some(mmproj)) = (models.first(), mmprojs.first()) {
-        return Some(ModelSource::Gguf {
+        return Some(ModelSource {
             model: (*model).clone(),
             mmproj: (*mmproj).clone(),
         });
@@ -259,130 +221,25 @@ fn find_gguf_pair(dir: &Path) -> Option<ModelSource> {
     None
 }
 
-/// Accept a safetensors model folder, a folder holding a GGUF pair, or a
-/// parent folder containing one of those (e.g. `Qwen3-ASR-1.7B` or
-/// `Qwen3-ASR-1.7B-GGUF`).
+/// Accept a folder holding a GGUF pair (main model + mmproj), or a
+/// parent folder containing one (e.g. `Qwen3-ASR-1.7B-GGUF`).
 pub fn validate_model_dir(selected: &Path) -> Result<ModelSource, String> {
     let candidates = [
         selected.to_path_buf(),
-        selected.join("Qwen3-ASR-1.7B"),
-        selected.join("Qwen3-ASR-0.6B"),
         selected.join("Qwen3-ASR-1.7B-GGUF"),
         selected.join("Qwen3-ASR-0.6B-GGUF"),
+        selected.join("Qwen3-ASR-1.7B"),
+        selected.join("Qwen3-ASR-0.6B"),
     ];
     for candidate in &candidates {
-        if is_safetensors_dir(candidate) {
-            return Ok(ModelSource::Safetensors(candidate.clone()));
-        }
         if let Some(source) = find_gguf_pair(candidate) {
             return Ok(source);
         }
     }
     Err(
-        "这个文件夹里没找到模型文件。请选择以下任意一种：\n\
-         1. 全量模型文件夹（包含 config.json 和 model.safetensors 分片）；\n\
-         2. GGUF 量化模型文件夹（包含主模型 .gguf 和 mmproj 开头的 .gguf 两个文件，\
-         例如 ggml-org/Qwen3-ASR-1.7B-GGUF 的 Q8_0 版本）；\n\
-         也可以选它们的上一级文件夹。"
+        "这个文件夹里没找到 GGUF 模型文件。请选择包含主模型 .gguf 和 mmproj 开头的 .gguf 两个文件的文件夹（例如 ggml-org/Qwen3-ASR-1.7B-GGUF 的 Q8_0 版本），也可以选它们的上一级文件夹。"
             .to_string(),
     )
-}
-
-
-/// The inference engine loads `tokenizer.json`, but the official
-/// Qwen3-ASR repositories do not ship one. Reconstruct it from
-/// vocab.json + merges.txt + tokenizer_config.json and write it into
-/// the model folder (once).
-pub fn ensure_tokenizer_json(model_dir: &Path) -> Result<(), String> {
-    let target = model_dir.join("tokenizer.json");
-    if target.is_file() {
-        return Ok(());
-    }
-    let vocab_text = fs::read_to_string(model_dir.join("vocab.json"))
-        .map_err(|e| format!("模型文件夹缺少 vocab.json：{e}"))?;
-    let merges_text = fs::read_to_string(model_dir.join("merges.txt"))
-        .map_err(|e| format!("模型文件夹缺少 merges.txt：{e}"))?;
-    let tok_config_text =
-        fs::read_to_string(model_dir.join("tokenizer_config.json")).unwrap_or_default();
-    let vocab: serde_json::Value =
-        serde_json::from_str(&vocab_text).map_err(|e| format!("vocab.json 解析失败：{e}"))?;
-    let merges: Vec<&str> = merges_text
-        .lines()
-        .filter(|l| !l.starts_with('#') && !l.is_empty())
-        .collect();
-    let tok_config: serde_json::Value =
-        serde_json::from_str(&tok_config_text).unwrap_or(serde_json::json!({}));
-    let mut added_tokens: Vec<serde_json::Value> = Vec::new();
-    if let Some(decoder_map) = tok_config["added_tokens_decoder"].as_object() {
-        let mut entries: Vec<(u64, &serde_json::Value)> = decoder_map
-            .iter()
-            .filter_map(|(k, v)| k.parse::<u64>().ok().map(|id| (id, v)))
-            .collect();
-        entries.sort_by_key(|(id, _)| *id);
-        for (id, v) in entries {
-            added_tokens.push(serde_json::json!({
-                "id": id,
-                "content": v["content"],
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "special": v["special"],
-            }));
-        }
-    }
-    let tokenizer_json = serde_json::json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": added_tokens,
-        "normalizer": {"type": "NFC"},
-        "pre_tokenizer": {
-            "type": "Sequence",
-            "pretokenizers": [
-                {
-                    "type": "Split",
-                    "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},
-                    "behavior": "Isolated",
-                    "invert": false
-                },
-                {
-                    "type": "ByteLevel",
-                    "add_prefix_space": false,
-                    "trim_offsets": false,
-                    "use_regex": false
-                }
-            ]
-        },
-        "post_processor": {
-            "type": "ByteLevel",
-            "add_prefix_space": false,
-            "trim_offsets": false,
-            "use_regex": false
-        },
-        "decoder": {
-            "type": "ByteLevel",
-            "add_prefix_space": false,
-            "trim_offsets": false,
-            "use_regex": false
-        },
-        "model": {
-            "type": "BPE",
-            "dropout": null,
-            "unk_token": null,
-            "continuing_subword_prefix": "",
-            "end_of_word_suffix": "",
-            "fuse_unk": false,
-            "byte_fallback": false,
-            "ignore_merges": false,
-            "vocab": vocab,
-            "merges": merges
-        }
-    });
-    let bytes = serde_json::to_vec(&tokenizer_json).map_err(|e| e.to_string())?;
-    fs::write(&target, bytes).map_err(|e| {
-        format!("无法在模型文件夹生成 tokenizer.json（文件夹可能只读）：{e}")
-    })
 }
 
 pub fn configured_model(app_data_dir: &Path) -> Option<ModelSource> {
@@ -416,26 +273,19 @@ mod tests {
         ] {
             fs::write(dir.join(name), b"GGUF").unwrap();
         }
-        match validate_model_dir(&dir).unwrap() {
-            ModelSource::Gguf { model, mmproj } => {
-                assert!(model.to_string_lossy().contains("Q8_0"));
-                assert!(mmproj.to_string_lossy().contains("Q8_0"));
-            }
-            other => panic!("expected GGUF, got {other:?}"),
-        }
+        let source = validate_model_dir(&dir).unwrap();
+        assert!(source.model.to_string_lossy().contains("Q8_0"));
+        assert!(source.mmproj.to_string_lossy().contains("Q8_0"));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn detects_safetensors_dir() {
+    fn rejects_safetensors_only_dir() {
         let dir = temp_dir("safetensors");
         for name in ["config.json", "tokenizer.json", "model.safetensors"] {
             fs::write(dir.join(name), b"{}").unwrap();
         }
-        assert!(matches!(
-            validate_model_dir(&dir).unwrap(),
-            ModelSource::Safetensors(_)
-        ));
+        assert!(validate_model_dir(&dir).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -475,6 +325,7 @@ mod tests {
         assert_eq!(old.ui.format, "srt");
         assert!(old.ui.overwrite);
         assert_eq!(old.ui.max_concurrency, 1);
+        assert!(old.ui.log_level.is_none());
         assert!(old.ui.f2_model.is_none());
         assert!(old.ui.f3_model.is_none());
         assert!(old.ui.burn_preset.is_none());

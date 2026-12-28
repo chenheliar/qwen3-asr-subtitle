@@ -1,7 +1,7 @@
 //! Audio pipeline, all in Rust:
 //! bundled ffmpeg extracts the audio track, silence detection splits it
 //! into utterance-sized segments, and each segment is transcribed by the
-//! pure-Rust Qwen3-ASR engine (candle, CUDA on Windows).
+//! bundled llama.cpp CUDA GGUF engine.
 
 use crate::diarize::{assign_speaker_labels, Diarizer};
 use crate::subtitle::{segment_to_cues, Cue};
@@ -274,10 +274,10 @@ pub struct TranscribeOutcome {
 }
 
 /// Transcribe one media file. `transcribe_segment(samples, language)`
-/// returns (text, detected_language) for one speech segment, so both
-/// the pure-Rust safetensors engine and the bundled llama.cpp GGUF
-/// engine plug into the same pipeline. `on_progress(percent, message)`
-/// is called as segments complete; `cancel` is checked between segments.
+/// returns (text, detected_language) for one speech segment; the bundled
+/// llama.cpp GGUF engine plugs into this pipeline.
+/// `on_progress(percent, message)` is called as segments complete;
+/// `cancel` is checked between segments.
 pub fn transcribe_file<F, T>(
     ffmpeg: &Path,
     transcribe_segment: &T,

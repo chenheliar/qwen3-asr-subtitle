@@ -36,9 +36,12 @@ const PROVIDER_DEFAULT_MODELS = {
 const MAX_CONCURRENCY_LIMIT = 8;
 const JOB_KIND_TO_FEATURE = {
   transcribe: "f1",
-  transcribe_translate: "f2",
+  f2_recognize: "f2",
+  f2_translate: "f2",
   subtitle_translation: "f3",
 };
+const LOG_LEVELS = { debug: 0, info: 1, warn: 2, error: 3 };
+const LOG_LABELS = { debug: "调试", info: "信息", warn: "警告", error: "错误" };
 
 const $ = (id) => document.getElementById(id);
 const state = {
@@ -79,6 +82,8 @@ const state = {
   jobSeq: 0,
   prefsReady: false,
   translationReady: false,
+  logLevel: "info",
+  logs: [],
   editor: { path: null, format: "srt", dirty: false },
 };
 
@@ -364,10 +369,11 @@ function saveUiPrefs() {
           burn_font_size: state.burn.fontSize,
           burn_color: state.burn.color,
           max_concurrency: state.maxConcurrency,
+          log_level: state.logLevel,
         },
       });
     } catch (err) {
-      log(`保存界面设置失败：${err}`);
+      log(`保存界面设置失败：${err}`, "error");
     }
   }, 150);
 }
@@ -390,15 +396,49 @@ async function loadUiSettings() {
     if (Number.isFinite(conc) && conc >= 1) {
       state.maxConcurrency = Math.min(MAX_CONCURRENCY_LIMIT, Math.round(conc));
     }
+    const lvl = String(ui.log_level || "").toLowerCase();
+    if (LOG_LEVELS[lvl] !== undefined) state.logLevel = lvl;
   } catch (err) {
-    log(`读取界面设置失败：${err}`);
+    log(`读取界面设置失败：${err}`, "error");
   }
 }
 
-function log(message) {
+function formatDuration(ms) {
+  const seconds = Math.max(0, ms) / 1000;
+  if (seconds < 60) return `${seconds.toFixed(1)} 秒`;
+  const total = Math.round(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h} 时 ${String(m).padStart(2, "0")} 分 ${String(s).padStart(2, "0")} 秒`;
+  return `${m} 分 ${String(s).padStart(2, "0")} 秒`;
+}
+function renderLogs() {
   const el = $("log");
-  el.textContent += message + "\n";
+  if (!el) return;
+  const threshold = LOG_LEVELS[state.logLevel] ?? LOG_LEVELS.info;
+  const lines = [];
+  for (const entry of state.logs) {
+    if ((LOG_LEVELS[entry.level] ?? 1) < threshold) continue;
+    const d = new Date(entry.time);
+    const stamp = [d.getHours(), d.getMinutes(), d.getSeconds()]
+      .map((n) => String(n).padStart(2, "0")).join(":");
+    lines.push(`[${stamp}] [${LOG_LABELS[entry.level] || entry.level}] ${entry.message}`);
+  }
+  el.textContent = lines.length ? lines.join("\n") + "\n" : "";
   el.scrollTop = el.scrollHeight;
+}
+function log(message, level = "info", persist = true, time = 0) {
+  const lvl = LOG_LEVELS[level] === undefined ? "info" : level;
+  const text = String(message);
+  const ts = Number(time) > 0 ? Number(time) : Date.now();
+  if (time && state.logs.some((e) => e.time === ts && e.level === lvl && e.message === text)) {
+    return;
+  }
+  state.logs.push({ time: ts, level: lvl, message: text });
+  if (state.logs.length > 3000) state.logs.splice(0, state.logs.length - 3000);
+  renderLogs();
+  if (persist) invoke("write_log", { level: lvl, message: text }).catch(() => {});
 }
 function fileName(path) { return path.split(/[\\/]/).pop(); }
 function dirName(path) {
@@ -467,8 +507,6 @@ function modelStatusText() {
   let description = state.modelDescription;
   if (description.startsWith("GGUF 量化模型：")) {
     description = description.slice("GGUF 量化模型：".length).replace(/\.gguf$/i, "");
-  } else if (description.startsWith("全量模型：")) {
-    description = description.slice("全量模型：".length);
   }
   return `模型：${description}${suffix}`;
 }
@@ -565,8 +603,6 @@ $("pick-model-button").addEventListener("click", async () => {
 });
 
 $("open-gguf-download").addEventListener("click", () => openExternal("https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF"));
-$("open-full-download").addEventListener("click", () => openExternal("https://huggingface.co/Qwen/Qwen3-ASR-1.7B"));
-$("open-modelscope-download").addEventListener("click", () => openExternal("https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B"));
 $("open-nvidia-driver").addEventListener("click", () => openExternal("https://www.nvidia.com/en-us/drivers/"));
 
 // -------------------------------------------------------------- language ----
@@ -653,7 +689,7 @@ async function saveRecognitionSettings() {
   try {
     await invoke("save_recognition_settings", { settings: state.recognition });
   } catch (err) {
-    log(`保存识别设置失败：${err}`);
+    log(`保存识别设置失败：${err}`, "error");
   }
 }
 function applyRecognitionSettings(settings) {
@@ -888,7 +924,7 @@ function schedulePersistTranslation() {
       refreshFeatureModelSelects();
       updateApiKeyStatus(hasApiKey);
     } catch (err) {
-      log(`自动保存翻译设置失败：${err}`);
+      log(`自动保存翻译设置失败：${err}`, "error");
     }
   }, 600);
 }
@@ -1125,6 +1161,56 @@ function initBurnStyleUI() {
   selectBurnPreset(state.burn.preset, { resetColor: false });
 }
 
+function resetItemTiming(item) {
+  item.startedAt = null;
+  item.finishedAt = null;
+  if (item.time) item.time.textContent = "";
+}
+function renderItemTime(item) {
+  if (!item.time) return;
+  if (!item.startedAt || !item.finishedAt) {
+    item.time.textContent = "";
+    return;
+  }
+  item.time.textContent = `本任务耗时 ${formatDuration(item.finishedAt - item.startedAt)}`;
+}
+function updateFeatureTotal(feature) {
+  const el = $(`total-${feature}`);
+  if (!el) return;
+  const items = [...state.features[feature].items.values()].filter((it) => !it.removed);
+  const busy = featureJobsRunning(feature) ||
+    state.jobQueue.some((job) => job.feature === feature && !job.item.removed) ||
+    items.some((it) => ["queued", "running", "waiting"].includes(it.status));
+  if (!items.length || busy) {
+    el.textContent = "";
+    return;
+  }
+  const starts = items.map((it) => it.startedAt).filter(Boolean);
+  const ends = items.map((it) => it.finishedAt).filter(Boolean);
+  if (!starts.length || !ends.length) {
+    el.textContent = "";
+    return;
+  }
+  const totalMs = Math.max(...ends) - Math.min(...starts);
+  const ok = items.filter((it) => it.status === "done").length;
+  const failed = items.filter((it) => it.status === "error").length;
+  const cancelled = items.filter((it) => it.status === "cancelled").length;
+  const parts = [`成功 ${ok}`];
+  if (failed) parts.push(`失败 ${failed}`);
+  if (cancelled) parts.push(`已取消 ${cancelled}`);
+  const title = failed || cancelled ? "全部结束" : "全部完成";
+  el.textContent = `${title} · 共 ${items.length} 个任务，总耗时 ${formatDuration(totalMs)}（${parts.join("，")}）`;
+}
+async function openOutputFolder(item) {
+  if (!item.output) return;
+  try {
+    await invoke("open_folder", { path: dirName(item.output) });
+  } catch (err) {
+    log(`打开输出目录失败：${err}`, "error");
+    setStatus(item.feature, `打开输出目录失败：${err}`);
+  }
+}
+
 function renderItemActions(item) {
   item.actionsEl.innerHTML = "";
   const { feature } = item;
@@ -1193,6 +1279,10 @@ function renderItemActions(item) {
       makeButton("更换字幕", "", () => chooseSubtitleForBurnItem(item), "file"),
     );
   }
+  if (item.status === "done" && item.output) {
+    item.actionsEl.appendChild(
+      makeButton("打开目录", "", () => openOutputFolder(item), "folder"));
+  }
   if (item.status === "error" || item.status === "cancelled") {
     item.actionsEl.appendChild(makeButton("重试", "primary", () => retryItem(item), "retry"));
   }
@@ -1212,7 +1302,9 @@ function addQueueItem(feature, path) {
   name.textContent = fileName(path);
   const sub = document.createElement("span");
   sub.className = "q-sub";
-  main.append(name, sub);
+  const time = document.createElement("span");
+  time.className = "q-time";
+  main.append(name, sub, time);
   const badge = document.createElement("span");
   badge.className = "q-state";
   badge.textContent = "排队中";
@@ -1221,17 +1313,20 @@ function addQueueItem(feature, path) {
   li.append(main, badge, actionsEl);
   $(`queue-${feature}`).appendChild(li);
   const item = {
-    feature, path, li, badge, sub, actionsEl,
+    feature, path, li, badge, sub, time, actionsEl,
     status: "queued", output: null, audioTrack: 0, tracks: null,
     snapshot: null, runningJobId: null, removed: false,
+    startedAt: null, finishedAt: null,
   };
   state.features[feature].items.set(path, item);
   renderItemActions(item);
+  updateFeatureTotal(feature);
   return item;
 }
 
 function removeItem(item) {
   if (item.removed) return;
+  if (item.feature === "f2") discardF2Pending(item.path);
   item.removed = true;
   const wasRunning = Boolean(item.runningJobId);
   if (wasRunning) {
@@ -1256,6 +1351,11 @@ function retryItem(item) {
     showBurnWaiting(item);
     return;
   }
+  if (item.feature === "f2") {
+    item.f2Recognized = null;
+    discardF2Pending(item.path);
+  }
+  resetItemTiming(item);
   item.status = "queued";
   item.li.classList.remove("error", "done", "cancelled");
   item.badge.textContent = "排队中";
@@ -1295,26 +1395,41 @@ function refreshRunDots() {
     const queued = state.jobQueue.some((job) => job.feature === f && !job.item.removed);
     $(`dot-${f}`).classList.toggle("hidden", !(running || queued));
     $(`cancel-${f}`).disabled = !cancelable;
+    updateFeatureTotal(f);
   }
 }
 
 function buildJob(item, snapshot) {
   const { feature, path } = item;
   if (snapshot) return { feature, item, ...snapshot };
-  if (feature === "f1" || feature === "f2") {
+  if (feature === "f1") {
     return {
-      feature, item, kind: feature === "f1" ? "transcribe" : "transcribe_translate",
+      feature, item, kind: "transcribe",
       command: "start_transcription",
       params: {
         files: [path],
         language: state.language,
         format: state.format,
         overwrite: state.overwrite,
-        jobKind: feature === "f1" ? "transcribe" : "transcribe_translate",
-        targetLanguage: feature === "f2" ? $("target-f2").value : null,
-        outputMode: feature === "f2" ? state.mode.f2 : null,
-        translationModel: feature === "f2" ? ($("model-f2").value || null) : null,
         audioTracks: { [path]: item.audioTrack || 0 },
+      },
+    };
+  }
+  if (feature === "f2") {
+    // Stage 1: recognise. Translation settings ride in the snapshot so
+    // stage 2 uses what was selected when the item was queued.
+    return {
+      feature, item, kind: "f2_recognize",
+      command: "start_f2_recognize",
+      params: {
+        file: path,
+        language: state.language,
+        format: state.format,
+        overwrite: state.overwrite,
+        audioTrack: item.audioTrack || 0,
+        targetLanguage: $("target-f2").value,
+        outputMode: state.mode.f2,
+        translationModel: $("model-f2").value || null,
       },
     };
   }
@@ -1344,7 +1459,38 @@ function enqueueItem(item, snapshot) {
   delete baseParams.jobId;
   item.snapshot = { kind: job.kind, command: job.command, params: baseParams };
   job.params = baseParams;
+  if (job.kind === "f2_recognize") item.f2Recognized = null;
   item.status = "queued";
+  state.jobQueue.push(job);
+  refreshRunDots();
+  pumpQueue();
+}
+
+function enqueueF2Translate(item) {
+  const base = (item.snapshot && item.snapshot.params) || {};
+  const params = {
+    file: item.path,
+    format: base.format || state.format,
+    overwrite: typeof base.overwrite === "boolean" ? base.overwrite : state.overwrite,
+    targetLanguage: base.targetLanguage || $("target-f2").value,
+    outputMode: base.outputMode || state.mode.f2,
+    translationModel: base.translationModel !== undefined
+      ? base.translationModel
+      : ($("model-f2").value || null),
+  };
+  const job = {
+    id: nextJobId(),
+    feature: "f2",
+    item,
+    kind: "f2_translate",
+    command: "start_f2_translate",
+    params,
+  };
+  item.f2Recognized = null;
+  item.status = "queued";
+  item.li.classList.remove("running");
+  item.badge.textContent = "翻译排队中";
+  renderItemActions(item);
   state.jobQueue.push(job);
   refreshRunDots();
   pumpQueue();
@@ -1406,6 +1552,7 @@ function enqueueBurn(item, subtitlePath) {
   const subtitle = subtitlePath || item.subtitle || item.output;
   if (!subtitle) return;
   item.subtitle = subtitle;
+  resetItemTiming(item);
   const snapshot = {
     kind: "burn_in",
     command: "start_burn_in",
@@ -1429,10 +1576,46 @@ function enqueueBurn(item, subtitlePath) {
   pumpQueue();
 }
 
+function jobLane(job) {
+  return job.kind === "f2_translate" || job.kind === "subtitle_translation" ? "translate" : "gpu";
+}
+
+function laneRunning(lane) {
+  let count = 0;
+  for (const job of state.runningJobs.values()) {
+    if (jobLane(job) === lane) count += 1;
+  }
+  return count;
+}
+
+function stageLabel(kind) {
+  if (kind === "burn_in") return "压字幕中";
+  if (kind === "f2_recognize") return "识别中";
+  if (kind === "f2_translate") return "翻译中";
+  return "生成中";
+}
+
+function discardF2Pending(file) {
+  if (!file) return;
+  invoke("discard_f2_recognition", { file }).catch(() => {});
+}
+
 function pumpQueue() {
-  while (state.runningJobs.size < state.maxConcurrency && state.jobQueue.length) {
-    const job = state.jobQueue.shift();
-    if (job.item.removed) continue;
+  // Local GPU work (recognition / burn-in) and remote translation run in
+  // separate lanes, so the next video can start recognising while the
+  // previous one is still translating.
+  let i = 0;
+  while (i < state.jobQueue.length) {
+    const job = state.jobQueue[i];
+    if (job.item.removed) {
+      state.jobQueue.splice(i, 1);
+      continue;
+    }
+    if (laneRunning(jobLane(job)) >= state.maxConcurrency) {
+      i += 1;
+      continue;
+    }
+    state.jobQueue.splice(i, 1);
     startJob(job);
   }
 }
@@ -1441,26 +1624,30 @@ function startJob(job) {
   job.startedAt = Date.now();
   job.percent = 0;
   job.cancelRequested = false;
+  if (!job.item.startedAt) job.item.startedAt = Date.now();
   state.runningJobs.set(job.id, job);
   job.item.runningJobId = job.id;
   job.item.status = "running";
   job.item.li.classList.add("running");
-  job.item.badge.textContent = job.kind === "burn_in" ? "压字幕中…" : "生成中…";
+  job.item.badge.textContent = `${stageLabel(job.kind)}…`;
   renderItemActions(job.item);
   refreshRunDots();
   if (!updateFeatureProgress(job.feature)) setProgress(job.feature, 0);
-  $(`open-${job.feature}`).classList.remove("done-highlight");
+  log(`执行任务 ${job.id}（${job.kind}）：${fileName(job.item.path)}`, "debug");
   invoke(job.command, { ...job.params, jobId: job.id }).catch((err) => {
     state.runningJobs.delete(job.id);
     job.item.runningJobId = null;
+    if (job.kind === "f2_translate") discardF2Pending(job.item.path);
     if (!job.item.removed) {
       job.item.status = "error";
+      job.item.finishedAt = Date.now();
       job.item.li.classList.remove("running");
       job.item.li.classList.add("error");
       job.item.badge.textContent = "启动失败";
       renderItemActions(job.item);
+      renderItemTime(job.item);
       setStatus(job.feature, `启动失败：${err}`);
-      log(`启动失败：${err}`);
+      log(`任务启动失败（${job.command}）：${err}`, "error");
     }
     if (!updateFeatureProgress(job.feature)) setProgress(job.feature, 0);
     refreshRunDots();
@@ -1491,6 +1678,7 @@ function cancelAllFeature(feature) {
   for (const job of state.jobQueue) {
     if (job.feature === feature && !job.item.removed) {
       const item = job.item;
+      if (job.kind === "f2_translate") discardF2Pending(item.path);
       item.status = "cancelled";
       item.badge.textContent = "已取消";
       item.li.classList.remove("waiting", "running");
@@ -1503,6 +1691,7 @@ function cancelAllFeature(feature) {
   state.jobQueue = remaining;
   for (const item of state.features[feature].items.values()) {
     if (!item.removed && item.status === "waiting") {
+      if (feature === "f2") discardF2Pending(item.path);
       item.status = "cancelled";
       item.badge.textContent = "已取消";
       item.li.classList.remove("waiting");
@@ -1525,6 +1714,7 @@ function clearFeatureList(feature) {
   }
   state.jobQueue = state.jobQueue.filter((job) => job.feature !== feature);
   for (const item of [...state.features[feature].items.values()]) {
+    if (feature === "f2") discardF2Pending(item.path);
     item.removed = true;
     item.li.remove();
   }
@@ -1622,7 +1812,7 @@ async function addFiles(feature, paths) {
       ? `跳过 ${skipped} 个文件：字幕翻译只接受 .srt / .vtt / .ass 字幕文件。`
       : `跳过 ${skipped} 个不支持的文件。`;
     setStatus(feature, hint);
-    log(hint);
+    log(hint, "warn");
   }
   if (!accepted.length) {
     if (paths.length) setStatus(feature, "没有找到可处理的文件。");
@@ -1630,6 +1820,7 @@ async function addFiles(feature, paths) {
   }
   if ((feature === "f1" || feature === "f2") && !requireModel(feature)) return;
   if ((feature === "f2" || feature === "f3") && !requireTranslation(feature)) return;
+  log(`添加任务（${feature}）：${accepted.map(fileName).join("、")}`, "debug");
   if (feature === "f4") {
     await addBurnFiles(accepted);
     return;
@@ -1679,11 +1870,6 @@ for (const f of ["f1", "f2", "f3", "f4"]) {
   });
   $(`cancel-${f}`).addEventListener("click", () => {
     cancelAllFeature(f);
-  });
-  $(`open-${f}`).addEventListener("click", async () => {
-    const dir = state.features[f].lastOutputDir;
-    if (dir) await invoke("open_folder", { path: dir });
-    else setStatus(f, f === "f4" ? "还没有输出视频，先拖一个视频进来吧。" : "还没有生成字幕，先拖一个文件进来吧。");
   });
   $(`clear-${f}`).addEventListener("click", () => {
     clearFeatureList(f);
@@ -1749,7 +1935,7 @@ async function openEditor(path) {
     $("editor").classList.remove("hidden");
     $("editor-scrim").classList.remove("hidden");
   } catch (err) {
-    log(`打开字幕预览失败：${err}`);
+    log(`打开字幕预览失败：${err}`, "error");
     showToast(`打开字幕预览失败：${err}`, "error");
   }
 }
@@ -1801,7 +1987,7 @@ function handleTranscriptionEvent(data) {
     feature = first && first.feature;
   }
   if (data.type === "log") {
-    log(data.message);
+    log(data.message, String(data.level || "info").toLowerCase());
     if (feature && (!job || (!job.item.removed && !job.cancelRequested))) {
       setStatus(feature, data.message);
     }
@@ -1817,10 +2003,27 @@ function handleTranscriptionEvent(data) {
     if (!item.removed) {
       item.li.classList.add("running");
       item.badge.textContent =
-        `${data.job_kind === "burn_in" ? "压字幕中" : "生成中"} ${data.percent}%${eta}`;
+        `${stageLabel(job.kind)} ${data.percent}%${eta}`;
       setStatus(feature, (data.message || "") + eta);
     }
     if (!updateFeatureProgress(feature)) setProgress(feature, job.percent);
+    return;
+  }
+
+  if (data.type === "file_recognized") {
+    job.percent = 100;
+    if (!item.removed) {
+      item.f2Recognized = {
+        originalOutput: data.original_output,
+        cues: data.cues,
+        detectedLanguage: data.detected_language,
+      };
+      item.status = "queued";
+      item.li.classList.remove("running");
+      item.sub.textContent = data.original_output || item.path;
+      item.badge.textContent = "识别完成，准备翻译";
+    }
+    log(`f2 识别完成：${fileName(data.file || item.path)} → ${fileName(data.original_output || "")}（${data.cues} 条）`, "info");
     return;
   }
 
@@ -1829,6 +2032,7 @@ function handleTranscriptionEvent(data) {
     if (data.burned) {
       if (!item.removed) {
         item.status = "done";
+        item.output = data.output;
         item.li.classList.remove("running");
         item.li.classList.add("done");
         item.badge.textContent = `烧录完成 · ${fileName(data.output)}`;
@@ -1838,8 +2042,7 @@ function handleTranscriptionEvent(data) {
       state.features[feature].lastOutputDir = dirName(data.output);
       if (!updateFeatureProgress(feature)) setProgress(feature, 100);
       setStatus(feature, `带字幕视频生成好了：${fileName(data.output)}`);
-      $(`open-${feature}`).classList.add("done-highlight");
-      log(`烧录完成：${data.output}`);
+      log(`压字幕完成：${fileName(data.file || item.path)} → ${fileName(data.output)}`, "info");
       return;
     }
     const kind = data.translated
@@ -1858,8 +2061,7 @@ function handleTranscriptionEvent(data) {
     if (!updateFeatureProgress(feature)) setProgress(feature, 100);
     setStatus(feature,
       `${kind}生成好了：${fileName(data.output)}（共 ${data.cues} 条）`);
-    $(`open-${feature}`).classList.add("done-highlight");
-    log(`字幕已生成：${data.output}`);
+    log(`${kind}生成完成：${fileName(data.file || item.path)} → ${fileName(data.output)}（${data.cues} 条）`, "info");
     return;
   }
 
@@ -1872,7 +2074,7 @@ function handleTranscriptionEvent(data) {
       renderItemActions(item);
     }
     setStatus(feature, `生成失败：${data.message}`);
-    log(`失败 ${data.file}：${data.message}`);
+    log(`任务失败 ${fileName(data.file || item.path)}：${data.message}`, "error");
     return;
   }
 
@@ -1885,21 +2087,32 @@ function handleTranscriptionEvent(data) {
       renderItemActions(item);
     }
     if (!updateFeatureProgress(feature)) setProgress(feature, 0);
+    log(`已取消：${fileName(item.path)}`, "warn");
     setStatus(feature, "已取消。");
     return;
   }
 
   if (data.type === "done") {
+    const finishedKind = job.kind;
+    const recognized = item.f2Recognized;
     const stuck = !item.removed && item.status === "running";
     if (stuck) {
       item.status = "error";
       item.li.classList.remove("running");
       item.li.classList.add("error");
       item.badge.textContent = "任务异常终止";
+      log(`任务异常终止：${fileName(item.path)}（${data.job_id}）`, "error");
       renderItemActions(item);
     }
     const status = item.status;
     finishJob(data.job_id);
+    if (finishedKind === "f2_recognize" && status === "queued" && !item.removed && recognized) {
+      enqueueF2Translate(item);
+    } else if (!item.removed && ["done", "error", "cancelled"].includes(status)) {
+      item.finishedAt = Date.now();
+      renderItemTime(item);
+    }
+    updateFeatureTotal(feature);
     if (!updateFeatureProgress(feature) && status !== "done") {
       setProgress(feature, 0);
     }
@@ -1910,6 +2123,15 @@ async function initEvents() {
   await listen("model-status", (event) => {
     state.modelStatus = event.payload.status;
     refreshModelStatus();
+  });
+  await listen("app-log", (event) => {
+    const payload = event.payload || {};
+    log(
+      payload.message || "",
+      String(payload.level || "info").toLowerCase(),
+      false,
+      payload.time,
+    );
   });
   await listen("transcription-event", (event) => {
     handleTranscriptionEvent(event.payload);
@@ -1937,12 +2159,34 @@ async function initEvents() {
   initNavDrawer();
   setDot("header-status-dot", "ok");
   fillTargetSelects();
+  try {
+    const history = await invoke("get_log_history");
+    for (const entry of history) {
+      log(entry.message, entry.level, false, entry.time);
+    }
+  } catch (_) { /* ignore */ }
   await loadUiSettings();
   initBurnStyleUI();
   selectLanguage(state.language);
   selectFormat(state.format);
   $("overwrite-check").checked = state.overwrite;
   $("concurrency-select").value = String(state.maxConcurrency);
+  $("log-level").value = state.logLevel;
+  $("log-level").addEventListener("change", (e) => {
+    const level = e.target.value;
+    if (LOG_LEVELS[level] === undefined) return;
+    state.logLevel = level;
+    saveUiPrefs();
+    renderLogs();
+    log(`日志级别已切换为：${LOG_LABELS[level]}`, "info");
+  });
+  $("open-log-folder").addEventListener("click", async () => {
+    try {
+      await invoke("open_log_folder");
+    } catch (err) {
+      log(`打开日志文件夹失败：${err}`, "error");
+    }
+  });
   selectMode("f2", state.ui.f2_mode || "bilingual");
   selectMode("f3", state.ui.f3_mode || "bilingual");
   selectMode("settings", "bilingual");
@@ -1972,16 +2216,29 @@ async function initEvents() {
   try {
     await loadTranslationSettings();
   } catch (err) {
-    log(`读取翻译设置失败：${err}`);
+    log(`读取翻译设置失败：${err}`, "error");
   }
   state.translationReady = true;
   try {
     applyRecognitionSettings(await invoke("get_recognition_settings"));
   } catch (err) {
-    log(`读取识别设置失败：${err}`);
+    log(`读取识别设置失败：${err}`, "error");
   }
   state.prefsReady = true;
   const ready = await refreshSetup();
   if (ready) showPage("f1");
   else showSettings("model");
+  log(
+    `界面就绪：模型=${state.modelReady ? (state.modelDescription || "已配置") : "未配置"}；` +
+    `运行组件=${state.runtime ? `ffmpeg=${state.runtime.ffmpegReady ? "就绪" : "缺失"}，llama=${state.runtime.llamaReady ? "就绪" : "缺失"}，角色分离=${state.runtime.diarizerReady ? "就绪" : "缺失"}` : "未知"}；` +
+    `GPU=${state.gpuAvailable ? "可用" : "未检测到"}`,
+    "info",
+  );
 })();
+window.addEventListener("error", (event) => {
+  log(`界面脚本错误：${event.message}（${event.filename || ""}:${event.lineno || 0}）`, "error");
+});
+window.addEventListener("unhandledrejection", (event) => {
+  const reason = event.reason;
+  log(`未处理的异步错误：${reason && (reason.stack || reason.message) || reason}`, "error");
+});

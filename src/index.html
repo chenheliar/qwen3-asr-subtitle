@@ -159,9 +159,6 @@
                 <button class="cmd-btn" id="cancel-f1" type="button" disabled>
                   <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg><span>全部取消</span>
                 </button>
-                <button class="cmd-btn" id="open-f1" type="button">
-                  <svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg><span>打开字幕所在文件夹</span>
-                </button>
                 <button class="cmd-btn" id="clear-f1" type="button">
                   <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg><span>清空列表</span>
                 </button>
@@ -170,6 +167,7 @@
             <ul class="queue" id="queue-f1"></ul>
             <div class="progress-track"><div class="progress-fill" id="progress-f1"></div></div>
             <p class="status" id="status-f1" role="status" aria-live="polite">就绪。第一次生成会先把模型加载到显卡，需要等几十秒。</p>
+            <p class="queue-total" id="total-f1" role="status" aria-live="polite"></p>
           </div>
         </section>
 
@@ -249,9 +247,6 @@
                 <button class="cmd-btn" id="cancel-f2" type="button" disabled>
                   <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg><span>全部取消</span>
                 </button>
-                <button class="cmd-btn" id="open-f2" type="button">
-                  <svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg><span>打开字幕所在文件夹</span>
-                </button>
                 <button class="cmd-btn" id="clear-f2" type="button">
                   <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg><span>清空列表</span>
                 </button>
@@ -260,6 +255,7 @@
             <ul class="queue" id="queue-f2"></ul>
             <div class="progress-track"><div class="progress-fill" id="progress-f2"></div></div>
             <p class="status" id="status-f2" role="status" aria-live="polite">就绪。</p>
+            <p class="queue-total" id="total-f2" role="status" aria-live="polite"></p>
           </div>
         </section>
 
@@ -315,9 +311,6 @@
                 <button class="cmd-btn" id="cancel-f3" type="button" disabled>
                   <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg><span>全部取消</span>
                 </button>
-                <button class="cmd-btn" id="open-f3" type="button">
-                  <svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg><span>打开译文所在文件夹</span>
-                </button>
                 <button class="cmd-btn" id="clear-f3" type="button">
                   <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg><span>清空列表</span>
                 </button>
@@ -326,6 +319,7 @@
             <ul class="queue" id="queue-f3"></ul>
             <div class="progress-track"><div class="progress-fill" id="progress-f3"></div></div>
             <p class="status" id="status-f3" role="status" aria-live="polite">就绪。</p>
+            <p class="queue-total" id="total-f3" role="status" aria-live="polite"></p>
           </div>
         </section>
 
@@ -411,9 +405,6 @@
                 <button class="cmd-btn" id="cancel-f4" type="button" disabled>
                   <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg><span>全部取消</span>
                 </button>
-                <button class="cmd-btn" id="open-f4" type="button">
-                  <svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg><span>打开输出文件夹</span>
-                </button>
                 <button class="cmd-btn" id="clear-f4" type="button">
                   <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg><span>清空列表</span>
                 </button>
@@ -422,6 +413,7 @@
             <ul class="queue" id="queue-f4"></ul>
             <div class="progress-track"><div class="progress-fill" id="progress-f4"></div></div>
             <p class="status" id="status-f4" role="status" aria-live="polite">就绪。</p>
+            <p class="queue-total" id="total-f4" role="status" aria-live="polite"></p>
           </div>
         </section>
 
@@ -446,8 +438,6 @@
                 <p>请先下载 Qwen3-ASR 模型，再回到这里点击「选择…」选中模型文件夹。GGUF 推荐下载 Qwen3-ASR-1.7B-Q8_0.gguf 和 mmproj-Qwen3-ASR-1.7B-Q8_0.gguf 两个文件，放在同一个文件夹。</p>
                 <div class="notice-actions">
                   <button class="btn btn-primary" id="open-gguf-download" type="button">下载 GGUF 模型（Hugging Face）</button>
-                  <button class="btn" id="open-full-download" type="button">全量模型（Hugging Face）</button>
-                  <button class="btn" id="open-modelscope-download" type="button">全量模型（ModelScope）</button>
                 </div>
               </div>
             </div>
@@ -470,7 +460,7 @@
             </div>
             <section class="card settings-card">
               <h3>识别模型</h3>
-              <p class="card-desc">应用、ffmpeg 和推理引擎已经装好了，只差模型文件。两种都可以，程序会自动识别。</p>
+              <p class="card-desc">应用、ffmpeg、llama.cpp CUDA 推理引擎和角色分离组件都已经装好了，只差 GGUF 模型文件。</p>
               <div class="field">
                 <span class="field-label">模型文件夹</span>
                 <span class="field-value path-text" id="model-path">尚未配置</span>
@@ -485,7 +475,7 @@
                 <span class="field-value" id="settings-gpu">检测中…</span>
               </div>
               <p class="status" id="model-status"></p>
-              <p class="card-desc">全量模型 <code>Qwen3-ASR-1.7B</code> 文件夹约 4.5 GB，精度最高；GGUF 量化模型包含主模型和 <code>mmproj</code> 两个 <code>.gguf</code> 文件（Q8_0 合计约 2.4 GB）。没有模型时上方会显示下载入口；下载后点击「选择…」选中模型文件夹。</p>
+              <p class="card-desc">只支持 GGUF 量化模型：包含主模型和 <code>mmproj</code> 两个 <code>.gguf</code> 文件（Q8_0 合计约 2.4 GB），放在同一文件夹即可。没有模型时上方会显示下载入口；下载后点击「选择…」选中模型文件夹或它的上一级。</p>
             </section>
 
             <section class="card settings-card">
@@ -541,7 +531,7 @@
                   </div>
                 </div>
               </div>
-              <p class="card-desc">同时运行的任务数量。显存或网络有限时建议保持 1；调大后可以同时处理、翻译或烧录多个文件。</p>
+              <p class="card-desc">本地识别 / 压字幕与在线翻译各自同时运行的最大任务数。保持 1 时，上一条视频在翻译期间，下一条会提前开始识别；显存或翻译服务限流时建议保持 1。</p>
             </section>
 
             <section class="card settings-card">
@@ -677,6 +667,21 @@
 
           <details class="log-details">
             <summary>运行日志</summary>
+            <div class="log-toolbar">
+              <span class="option-label">日志级别</span>
+              <div class="nselect nselect-inline" id="log-level" data-value="info" tabindex="0" role="combobox" aria-haspopup="listbox" aria-expanded="false" title="日志级别">
+                <span class="nselect-label">信息（默认）</span>
+                <svg class="icon nselect-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+                <div class="nselect-menu" role="listbox">
+                  <button class="nselect-option" type="button" role="option" data-value="debug">调试（最详细）</button>
+                  <button class="nselect-option" type="button" role="option" data-value="info">信息（默认）</button>
+                  <button class="nselect-option" type="button" role="option" data-value="warn">警告及以上</button>
+                  <button class="nselect-option" type="button" role="option" data-value="error">仅错误</button>
+                </div>
+              </div>
+              <button class="btn" id="open-log-folder" type="button">打开日志文件夹</button>
+              <span class="log-hint">同时写入应用数据目录的 logs/app.log（超过 5 MB 轮转为 app.old.log）。</span>
+            </div>
             <pre id="log"></pre>
           </details>
         </section>

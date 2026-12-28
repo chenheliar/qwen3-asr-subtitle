@@ -6,7 +6,8 @@
 界面是左右分栏工作台，左边四个功能、底部设置：
 
 1. **视频生成字幕** — 拖视频出原文字幕。
-2. **视频生成翻译字幕** — 拖视频，识别后自动翻译，出双语或仅译文字幕。
+2. **视频生成翻译字幕** — 拖视频，识别后自动翻译，出双语或仅译文字幕；
+   一次拖入多条视频时，上一条在翻译期间下一条会提前开始识别（两阶段流水线）。
 3. **字幕翻译** — 拖已有 `.srt` / `.vtt` / `.ass` 字幕文件只翻译，译文生成在
    原文件旁边（如 `movie.en.srt` → `movie.en.zh.srt`）。
 4. **字幕压进视频** — 把 `.srt` / `.vtt` / `.ass` 直接压进画面生成 `视频名.subtitled.mp4`；
@@ -32,19 +33,16 @@ v0.5.0 新增：
 ## 用户使用（小白版）
 
 1. 从 GitHub Actions 的构建产物（或 Releases）下载 Windows 安装包，双击安装。
-   安装包里已经带好全部运行组件，包括 **ffmpeg**，不需要装 Python 或其他东西。
-2. 第一次打开会直接进设置页，点「选择…」，选中模型所在的文件夹（也可以选它的
-   上一级文件夹），程序会自动识别是哪一种。配置只做这一次。
-   - **全量模型**（精度最高）：`Qwen3-ASR-1.7B` 文件夹，里面有
-     `config.json` 和 safetensors 权重分片，约 4.5 GB。
-     在 [ModelScope](https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B) 或
-     [Hugging Face](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) 下载整个仓库。
-   - **GGUF 量化模型**（体积小）：文件夹里有主模型 `.gguf` 和
-     `mmproj` 开头的 `.gguf` 两个文件。例如
-     [ggml-org/Qwen3-ASR-1.7B-GGUF](https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF)
-     的 Q8_0 版：`Qwen3-ASR-1.7B-Q8_0.gguf`（2.02 GB）+
-     `mmproj-Qwen3-ASR-1.7B-Q8_0.gguf`（339 MB），精度接近全量；
-     同仓库的 BF16 版也可以。
+   安装包里已经带好全部运行组件（**ffmpeg**、CUDA 版 llama.cpp 和角色分离组件），
+   只要电脑是 NVIDIA 显卡并装有支持 CUDA 13 的驱动，不需要装 Python、CUDA Toolkit
+   或其他东西。
+2. 第一次打开会直接进设置页，点「选择…」，选中 GGUF 模型所在的文件夹（也可以选
+   它的上一级文件夹）。配置只做这一次。只需下载 GGUF 量化模型：文件夹里有主模型
+   `.gguf` 和 `mmproj` 开头的 `.gguf` 两个文件。例如
+   [ggml-org/Qwen3-ASR-1.7B-GGUF](https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF)
+   的 Q8_0 版：`Qwen3-ASR-1.7B-Q8_0.gguf`（2.02 GB）+
+   `mmproj-Qwen3-ASR-1.7B-Q8_0.gguf`（339 MB），精度接近全量；
+   同仓库的 BF16 版也可以。
 3. 配置好后自动跳到「视频生成字幕」。选好视频语言（中文 / 英文 / 日语 /
    自动检测…），把视频拖进窗口，等进度走完，字幕就在视频旁边，
    播放器可自动加载。
@@ -80,7 +78,6 @@ v0.5.0 新增：
 | 后端逻辑 | Rust（`src-tauri/src/`）：模型配置校验、文件选择、任务调度、取消 |
 | 抽音轨 / 静音检测 | 安装包内置的 **ffmpeg**（Tauri `externalBin` sidecar），一次调用同时提取 16 kHz 音频并检测静音区间 |
 | 分段 | Rust 按静音切分语音段（最长 20 秒，合并短停顿，长段在最安静处切开） |
-| 语音识别（全量） | [`qwen3-asr`](https://docs.rs/crate/qwen3-asr) 纯 Rust 引擎（candle），Windows 版启用 CUDA 显卡加速 |
 | 语音识别（GGUF） | 安装包内置 llama.cpp CUDA 13.5 版（`src-tauri/src/llama.rs` 调用其本地服务，4 个并行槽位、按段长限制 `max_tokens`），跑 ggml-org 布局的 GGUF 主模型 + mmproj 对 |
 | 字幕生成 | Rust 断句 + SRT/VTT/TXT 渲染（`src-tauri/src/subtitle.rs`） |
 | 翻译 | Rust 调用 OpenAI / Gemini / DeepSeek / OpenAI 兼容接口（`src-tauri/src/translate.rs`），提示词可改，输出译文或双语字幕 |
@@ -94,16 +91,16 @@ v0.5.0 新增：
 推送到 `main` 或打 `v*` 标签、或在 Actions 页面手动运行
 **Build Windows installer**，流水线会：
 
-1. 安装 Rust 和 CUDA Toolkit 12.8；
+1. 安装 Rust；
 2. 下载 LGPL 静态版 ffmpeg、llama.cpp CUDA 13.5 版（含 CUDA 运行库）和 sherpa-onnx，打包进安装包；
 3. 生成应用图标，跑 Rust 单元测试；
-4. `cargo tauri build --features cuda --bundles nsis` 生成 NSIS 安装包；
+4. `cargo tauri build --bundles nsis` 生成 NSIS 安装包（不再需要 CUDA Toolkit / candle）；
 5. 上传为构建产物 `qwen3-asr-subtitle-windows-installer`；
    打标签时同时发布到 Releases。
 
 ## 本地开发
 
-前置：Rust stable、（Windows 显卡版）CUDA Toolkit 12.8。
+前置：Rust stable（不再需要 CUDA Toolkit / MSVC 的 CUDA 编译环境，CUDA 运行库随 llama.cpp 一起打包）。
 
 ```bash
 # 1. 准备打包用的 ffmpeg、CUDA 版 llama.cpp 与 sherpa-onnx
@@ -113,12 +110,10 @@ v0.5.0 新增：
 python3 scripts/generate-icon.py
 cargo install tauri-cli --version "^2" --locked
 cargo tauri icon src-tauri/icons/icon.png
-# 3. 开发运行（CPU）/ 显卡版
+# 3. 开发运行
 cargo tauri dev
-cargo tauri dev --features cuda    # NVIDIA
-cargo tauri dev --features metal   # macOS Apple Silicon
 # 4. 打包
-cargo tauri build --features cuda --bundles nsis
+cargo tauri build --bundles nsis
 ```
 
 ## 项目结构

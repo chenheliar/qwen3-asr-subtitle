@@ -9,6 +9,14 @@ $root = Split-Path -Parent $PSScriptRoot
 $dest = Join-Path $root "src-tauri\binaries\llama"
 $required = @(
     "llama-server.exe",
+    "llama-server-impl.dll",
+    "llama-common.dll",
+    "mtmd.dll",
+    "llama.dll",
+    "ggml.dll",
+    "ggml-base.dll",
+    "ggml-cuda.dll",
+    "libomp.dll",
     "cudart64_13.dll",
     "cublas64_13.dll",
     "cublasLt64_13.dll",
@@ -72,6 +80,21 @@ foreach ($dll in @("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
     $src = Join-Path $env:SystemRoot "System32\$dll"
     if (-not (Test-Path $src)) { throw "Missing VC++ runtime DLL: $src" }
     Copy-Item $src (Join-Path $dest $dll) -Force
+}
+
+# Keep only what llama-server needs at runtime; the release archive also
+# ships CLI tools and extra backends that would bloat the installer.
+$keep = @(
+    "llama-server.exe", "llama-server-impl.dll", "llama-common.dll", "mtmd.dll",
+    "llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cuda.dll", "libomp.dll",
+    "cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll",
+    "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+    "LICENSE-LLVM-OpenMP"
+)
+foreach ($item in Get-ChildItem $dest -File) {
+    if ($item.Name -like "ggml-cpu-*.dll") { continue }
+    if ($keep -contains $item.Name) { continue }
+    Remove-Item $item.FullName -Force
 }
 
 foreach ($name in $required) {

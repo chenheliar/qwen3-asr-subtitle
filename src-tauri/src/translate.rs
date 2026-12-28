@@ -27,6 +27,8 @@ pub const MAX_TRANSLATION_CONCURRENCY: usize = 8;
 /// still fall back to splitting in half.
 const MAX_BATCH_CUES: usize = 80;
 const MAX_BATCH_CHARS: usize = 12000;
+/// Retries for transport-level send failures (backoff 0.5s + 1s).
+const MAX_SEND_RETRIES: u32 = 2;
 
 /// A fresh stable session id for one translation job (all batches of a file
 /// share it); OpenCode Go requires the x-opencode-session header.
@@ -462,6 +464,29 @@ fn call_provider(
     }
 }
 
+/// A failed `send()` is worth retrying when the request never got an HTTP
+/// response because of a transport failure (connect/reset/TLS/proxy).
+/// Timeouts are excluded so a dead endpoint doesn't stall for more rounds.
+fn is_retryable_send_error(err: &reqwest::Error) -> bool {
+    err.is_request() && !err.is_timeout()
+}
+
+/// reqwest's `Display` only prints "error sending request for url (...)".
+/// Walk the source chain so the real cause (DNS, TCP, TLS, proxy) is visible.
+fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !out.ends_with(&text) {
+            out.push('：');
+            out.push_str(&text);
+        }
+        source = cause.source();
+    }
+    out
+}
+
 fn call_provider_http(
     settings: &TranslationSettings,
     client: &reqwest::blocking::Client,
@@ -473,20 +498,16 @@ fn call_provider_http(
 ) -> Result<String, String> {
     let user_content = serde_json::to_string(lines).map_err(|e| e.to_string())?;
 
-    let response = if settings.provider == "gemini" {
-        let body = serde_json::json!({
+    let is_gemini = settings.provider == "gemini";
+    let body = if is_gemini {
+        serde_json::json!({
             "systemInstruction": { "parts": [{ "text": system_prompt }] },
             "contents": [{ "role": "user", "parts": [{ "text": user_content }] }],
             "generationConfig": {
                 "temperature": 0.2,
                 "responseMimeType": "application/json",
             },
-        });
-        client
-            .post(url)
-            .header("x-goog-api-key", api_key.trim())
-            .json(&body)
-            .send()
+        })
     } else {
         let mut body = serde_json::json!({
             "model": settings.model.trim(),
@@ -501,18 +522,36 @@ fn call_provider_http(
         if settings.provider == "openai" || settings.provider == "deepseek" {
             body["response_format"] = serde_json::json!({ "type": "json_object" });
         }
-        let mut req = client
-            .post(url)
-            .bearer_auth(api_key.trim())
-            .json(&body);
-        if settings.provider == "opencode" || is_opencode_url(url) {
-            req = req
-                .header("User-Agent", OPENCODE_USER_AGENT)
-                .header("x-opencode-session", session_id);
+        body
+    };
+    let send_once = || {
+        let mut req = client.post(url).json(&body);
+        if is_gemini {
+            req = req.header("x-goog-api-key", api_key.trim());
+        } else {
+            req = req.bearer_auth(api_key.trim());
+            if settings.provider == "opencode" || is_opencode_url(url) {
+                req = req
+                    .header("User-Agent", OPENCODE_USER_AGENT)
+                    .header("x-opencode-session", session_id);
+            }
         }
         req.send()
-    }
-    .map_err(|e| format!("翻译请求失败（网络问题？）：{e}"))?;
+    };
+    let mut attempt = 0u32;
+    let response = loop {
+        match send_once() {
+            Ok(response) => break response,
+            Err(e) if attempt < MAX_SEND_RETRIES && is_retryable_send_error(&e) => {
+                attempt += 1;
+                // shortcut: 退避休眠不检查取消，取消后后台线程最多多活约 1.5 秒
+                std::thread::sleep(Duration::from_millis(500 * u64::from(attempt)));
+            }
+            Err(e) => {
+                return Err(format!("翻译请求失败（网络问题？）：{}", error_chain(&e)));
+            }
+        }
+    };
 
     let status = response.status();
     let text = response
@@ -1169,5 +1208,103 @@ mod tests {
         );
         let progress = progress.lock().unwrap();
         assert_eq!(progress.last(), Some(&(cues.len(), cues.len())));
+    }
+
+    #[test]
+    fn error_chain_keeps_nested_cause() {
+        #[derive(Debug)]
+        struct Cause;
+        impl std::fmt::Display for Cause {
+            fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("tcp connect error: Connection refused")
+            }
+        }
+        impl std::error::Error for Cause {}
+
+        #[derive(Debug)]
+        struct Top(Cause);
+        impl std::fmt::Display for Top {
+            fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("error sending request for url (https://example.test)")
+            }
+        }
+        impl std::error::Error for Top {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        assert_eq!(
+            error_chain(&Top(Cause)),
+            "error sending request for url (https://example.test)：tcp connect error: Connection refused"
+        );
+    }
+
+    #[test]
+    fn send_failure_is_retried() {
+        use std::io::{Read, Write};
+
+        fn read_full_request(stream: &mut std::net::TcpStream) {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                        for line in headers.lines() {
+                            if let Some(v) = line.strip_prefix("content-length:") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                if let Some(start) = header_end {
+                    if buf.len() >= start + content_length {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            // First two attempts: connection dropped before any response.
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+            }
+            let (mut stream, _) = listener.accept().unwrap();
+            read_full_request(&mut stream);
+            let body = serde_json::json!({
+                "choices": [{ "message": { "content":
+                    serde_json::json!({ "translations": ["你好"] }).to_string() } }]
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let settings = TranslationSettings {
+            provider: "custom".to_string(),
+            model: "mock-model".to_string(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            ..Default::default()
+        };
+        let out = test_translation(&settings, "test-key").unwrap();
+        server.join().unwrap();
+        assert_eq!(out, "你好");
     }
 }

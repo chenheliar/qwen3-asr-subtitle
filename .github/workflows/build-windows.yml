@@ -11,9 +11,6 @@ permissions:
 
 jobs:
   build-windows:
-    # Pin to windows-2022 (Visual Studio 2022): windows-latest moved to
-    # VS 2026 in June 2026, and CUDA 12.8's nvcc rejects VS versions
-    # newer than 2022 (fatal error C1189 in crt/host_config.h).
     runs-on: windows-2022
     steps:
       - name: Checkout
@@ -27,15 +24,6 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - name: Install CUDA toolkit (for candle CUDA kernels)
-        uses: Jimver/cuda-toolkit@v0.2.21
-        with:
-          cuda: "12.8.0"
-          method: network
-          # candle/cudarc links nvrtc.lib and curand.lib as well as
-          # cudart/cublas; without the nvrtc/curand sub-packages the
-          # final link fails with LNK1181: cannot open 'nvrtc.lib'.
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvrtc", "nvrtc_dev", "curand", "curand_dev"]'
 
       - name: Fetch bundled ffmpeg
         shell: pwsh
@@ -60,39 +48,9 @@ jobs:
         working-directory: src-tauri
         run: cargo test --lib
 
-      - name: Set up MSVC environment (cl.exe for nvcc)
-        # nvcc shells out to MSVC cl.exe for host code; it is installed on
-        # the runner but not on PATH until vcvarsall runs.
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
 
-      - name: Stage CUDA runtime DLLs beside the exe
-        # The app links cudart/cublas/nvrtc/curand dynamically, so the
-        # installer must ship those DLLs next to the exe (tauri.conf.json
-        # maps binaries/cuda/ onto the install root); end users only
-        # have the NVIDIA driver, not the CUDA toolkit.
-        shell: pwsh
-        run: |
-          $dest = "src-tauri/binaries/cuda"
-          New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          $patterns = @("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll",
-                        "nvrtc64_*.dll", "nvrtc-builtins64_*.dll", "curand64_*.dll")
-          foreach ($pattern in $patterns) {
-            $found = Get-ChildItem -Path (Join-Path $env:CUDA_PATH "bin") -Filter $pattern
-            if (-not $found) { throw "No $pattern in $env:CUDA_PATH\bin" }
-            $found | Copy-Item -Destination $dest -Force
-          }
-          Get-ChildItem $dest | ForEach-Object { Write-Host "  $($_.Name)" }
-
-      - name: Build NSIS installer (CUDA)
-        env:
-          # GitHub runners have no GPU/nvidia-smi; bindgen_cuda needs the
-          # target compute capability explicitly. 80 = Ampere baseline: the
-          # kernels are built as PTX, which JITs forward on RTX 30/40/50;
-          # 89 only covered RTX 40 and could not run on RTX 30.
-          CUDA_COMPUTE_CAP: "80"
-        run: cargo tauri build --features cuda --bundles nsis
+      - name: Build NSIS installer
+        run: cargo tauri build --bundles nsis
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
