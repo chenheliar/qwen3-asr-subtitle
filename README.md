@@ -146,7 +146,7 @@
 
 ## 开发者：构建安装包
 
-GitHub Actions（`.github/workflows/build-windows.yml`）会在推送到 `main`、打 `v*` 标签或手动触发时自动生成 NSIS 安装包。
+GitHub Actions（`.github/workflows/build-windows.yml`）会在推送到 `main`、打 `v*` 标签或手动触发时自动生成 NSIS 安装包，并自动发布或更新当前版本（`src-tauri/tauri.conf.json` 里的 version，如 `v0.5.0`）的 GitHub Release；推送到 `main` 成功后，在 Releases 页面即可直接下载最新安装包。
 
 本地构建步骤（Windows）：
 
