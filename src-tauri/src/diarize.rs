@@ -32,25 +32,30 @@ pub struct DiarSegment {
 
 /// Locate the bundled diarization CLI and models next to the executable,
 /// in Tauri's resource directory, or in the development binaries folder.
+pub fn find_diarizer_in_dir(dir: &Path) -> Option<Diarizer> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let binary = dir.join(BINARY_NAME);
+    let segmentation_model = dir.join(SEGMENTATION_MODEL_NAME);
+    let embedding_model = dir.join(EMBEDDING_MODEL_NAME);
+    if binary.is_file() && segmentation_model.is_file() && embedding_model.is_file() {
+        return Some(Diarizer {
+            binary,
+            segmentation_model,
+            embedding_model,
+        });
+    }
+    None
+}
+
 pub fn find_diarizer(exe_dir: Option<&Path>, resource_dir: Option<&Path>) -> Option<Diarizer> {
     if !cfg!(windows) {
         return None;
     }
-    let mut dirs: Vec<PathBuf> = Vec::new();
     for base in [exe_dir, resource_dir].into_iter().flatten() {
-        dirs.push(base.join(DIR_NAME));
-    }
-    dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries").join(DIR_NAME));
-    for dir in dirs {
-        let binary = dir.join(BINARY_NAME);
-        let segmentation_model = dir.join(SEGMENTATION_MODEL_NAME);
-        let embedding_model = dir.join(EMBEDDING_MODEL_NAME);
-        if binary.is_file() && segmentation_model.is_file() && embedding_model.is_file() {
-            return Some(Diarizer {
-                binary,
-                segmentation_model,
-                embedding_model,
-            });
+        if let Some(diarizer) = find_diarizer_in_dir(&base.join(DIR_NAME)) {
+            return Some(diarizer);
         }
     }
     None

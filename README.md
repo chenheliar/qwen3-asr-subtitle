@@ -64,15 +64,19 @@
 ## 下载与安装
 
 1. 从 GitHub Actions 的构建产物（或 Releases）下载 Windows 安装包并安装。
-2. 安装包已内置运行组件（ffmpeg、llama.cpp、角色分离组件），**不含识别模型**，首次使用需要在应用内下载 GGUF 模型（约 2.4 GB）。
-3. 推荐配置：Windows 10/11 64 位；NVIDIA 显卡、显存 ≥ 6 GB（RTX 4070 12 GB 很宽裕），驱动支持 CUDA 13。没有可用 CUDA 时会自动回退到 CPU，但识别会明显变慢。
+2. 安装包内置 ffmpeg 和 llama.cpp CPU 推理，**不含识别模型、CUDA 加速组件和角色分离组件**。首次使用需要在设置里下载 GGUF 模型（约 2.4 GB）；CUDA 显卡加速和角色分离在设置「识别模型」页的「可选组件」中按需下载（也作为 GitHub Release 的 Assets 提供 ZIP，可手动下载后用「从本地 ZIP 安装…」）。
+3. 推荐配置：Windows 10/11 64 位。基础包默认使用 CPU 识别（可用但较慢）；安装 CUDA 加速组件后使用 NVIDIA 显卡加速，建议显存 ≥ 6 GB（RTX 4070 12 GB 很宽裕），驱动支持 CUDA 13。没有可用 CUDA 或未安装组件时会自动使用 CPU。
 
 ## 快速上手
 
 1. **配置识别模型**：首次打开进入设置「识别模型」页，点击「下载 GGUF 模型（Hugging Face）」，下载主模型和 `mmproj` 模型（推荐 [ggml-org/Qwen3-ASR-1.7B-GGUF](https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF) 的 Q8_0 版：`Qwen3-ASR-1.7B-Q8_0.gguf` + `mmproj-Qwen3-ASR-1.7B-Q8_0.gguf`），放在同一文件夹，再点「选择…」选中该文件夹（或上一级文件夹）。
-2. **配置翻译（可选）**：在设置「翻译」页选择服务商（OpenAI / Gemini / DeepSeek / OpenCode Go / 自定义 OpenAI 兼容接口），填写模型和 API Key，点「测试连接」确认可用后保存。API Key 保存在 Windows 凭据管理器，不写入配置文件。
-3. **开始处理**：打开对应功能页，把文件、文件夹或字幕拖进虚线框，或点右上角选择文件/文件夹；页面顶部选好语言、目标语言、输出方式等参数，等待队列完成即可。
-4. **查看结果**：任务完成后点「打开目录」定位输出文件；还没安装播放器/编辑器时，可直接点「预览编辑」检查字幕。
+2. **安装可选组件（可选）**：在设置「识别模型」页的「可选组件」中：
+   - **CUDA 加速组件**（约 600 MB 压缩包，含 CUDA 运行库和 llama.cpp CUDA 后端）：安装后下次开始任务自动使用 NVIDIA 显卡加速；安装时会先释放当前显卡模型。
+   - **角色分离组件**（约 47 MB）：安装后才能开启「角色分离」。
+   - 点「下载并安装」自动从 GitHub Release Assets 下载并校验安装；如果自动下载失败，可点「打开 Releases 页面」在浏览器登录后下载对应的 `qwen3-asr-cuda-win-x64.zip` / `qwen3-asr-diarization-win-x64.zip`，再用「从本地 ZIP 安装…」选择文件安装。
+3. **配置翻译（可选）**：在设置「翻译」页选择服务商（OpenAI / Gemini / DeepSeek / OpenCode Go / 自定义 OpenAI 兼容接口），填写模型和 API Key，点「测试连接」确认可用后保存。API Key 保存在 Windows 凭据管理器，不写入配置文件。
+4. **开始处理**：打开对应功能页，把文件、文件夹或字幕拖进虚线框，或点右上角选择文件/文件夹；页面顶部选好语言、目标语言、输出方式等参数，等待队列完成即可。
+5. **查看结果**：任务完成后点「打开目录」定位输出文件；还没安装播放器/编辑器时，可直接点「预览编辑」检查字幕。
 
 ## 设置说明
 
@@ -81,11 +85,12 @@
 - **模型文件夹**：只支持 GGUF 模型，文件夹里需要主模型（如 `Qwen3-ASR-1.7B-Q8_0.gguf`）和 `mmproj` 开头的 `.gguf` 两个文件。
 - **显卡**：显示显卡名称、显存总量和当前可用显存；可用显存不足 4 GB 时会给出提示。
 - **显存管理**：点「立即释放模型显存」可立刻释放显卡占用；下次开始任务会自动重新加载。
+- **可选组件**：单独管理 CUDA 加速组件和角色分离组件；显示安装状态，支持在线下载安装、重新下载安装，以及从本地 ZIP 安装。组件安装到应用数据目录 `%LOCALAPPDATA%\com.heliar.qwen3-asr-subtitle\components`，不会影响安装包本体。
 
 ### 识别
 
 - **静音切分灵敏度**：安静环境切分更细（适合录音棚、播客）；标准适合一般视频；嘈杂环境阈值更高（适合背景音乐或噪音较多的视频）。改完下次生成生效。
-- **角色分离**：开启后在本机区分说话人并给每条字幕加说话人标注；可自动判断人数或指定 2–6 人，会增加一些处理时间。
+- **角色分离**：需要先在「可选组件」中安装角色分离组件；开启后在本机区分说话人并给每条字幕加说话人标注；可自动判断人数或指定 2–6 人，会增加一些处理时间。
 
 ### 任务
 
@@ -114,8 +119,8 @@
 
 ## 常见问题
 
-**没有 NVIDIA 显卡或驱动版本不够，能用吗？**
-可以启动，识别会自动回退到 CPU，但速度会明显变慢。建议使用支持 CUDA 13 的 NVIDIA 显卡与驱动，显存 ≥ 6 GB。角色分离、语音识别在本机完成。
+**没有 NVIDIA 显卡、驱动版本不够，或者没安装 CUDA 组件，能用吗？**
+可以。基础安装包默认使用 CPU 识别，不需要任何 CUDA 组件即可完成识别、翻译、编辑和压字幕，只是速度比显卡慢。有 NVIDIA 显卡（驱动支持 CUDA 13，建议显存 ≥ 6 GB）时，在设置「可选组件」中安装 CUDA 加速组件即可使用显卡加速；驱动异常时会自动回退到 CPU。角色分离、语音识别都在本机完成。
 
 **模型放在哪里？需要下载什么？**
 只需下载推荐的 GGUF 主模型和 `mmproj` 文件，放在同一个文件夹即可，在设置「识别模型」里选中该文件夹（或其上一级）。不需要 Python、CUDA Toolkit。
@@ -135,6 +140,9 @@
 **模型一直占着显存怎么办？**
 可在设置「识别模型」点「立即释放模型显存」，或在「任务」里设置空闲自动释放时间；下次开始任务会自动重新加载，无需重启应用。
 
+**可选组件下载失败或界面里装不上怎么办？**
+组件文件同时上传在 GitHub Release 的 Assets 中。打开 Releases 页面，下载 `qwen3-asr-cuda-win-x64.zip` 或 `qwen3-asr-diarization-win-x64.zip`，回到设置「可选组件」点对应的「从本地 ZIP 安装…」选择刚下载的文件即可；安装过程会校验压缩包内容并替换旧文件。如果仓库是私有的，自动下载可能因无权限失败，此时请用浏览器登录 GitHub 后手动下载 ZIP。
+
 **字幕文件会被覆盖吗？**
 生成输出遵循设置里的「覆盖已有字幕」开关：关闭时自动生成 `名字 (1).srt` 等。字幕压制不会覆盖已有的 `.subtitled.mp4`。在预览编辑器里保存修改会写回原字幕文件，并先生成同名 `.bak` 备份。
 
@@ -146,7 +154,7 @@
 
 ## 开发者：构建安装包
 
-GitHub Actions（`.github/workflows/build-windows.yml`）会在推送到 `main`、打 `v*` 标签或手动触发时自动生成 NSIS 安装包，并自动发布或更新当前版本（`src-tauri/tauri.conf.json` 里的 version，如 `v0.5.0`）的 GitHub Release；推送到 `main` 成功后，在 Releases 页面即可直接下载最新安装包。
+GitHub Actions（`.github/workflows/build-windows.yml`）会在推送到 `main`、打 `v*` 标签或手动触发时自动生成 NSIS 安装包，并自动发布或更新当前版本（`src-tauri/tauri.conf.json` 里的 version，如 `v0.5.0`）的 GitHub Release；同一 Release 的 Assets 还会上传 CUDA 加速组件 ZIP、角色分离组件 ZIP 和 `SHA256SUMS.txt`。推送到 `main` 成功后，在 Releases 页面即可直接下载最新安装包和可选组件。
 
 本地构建步骤（Windows）：
 
@@ -155,6 +163,8 @@ GitHub Actions（`.github/workflows/build-windows.yml`）会在推送到 `main`�
 powershell -ExecutionPolicy Bypass -File scripts/fetch-ffmpeg.ps1
 powershell -ExecutionPolicy Bypass -File scripts/fetch-llama.ps1
 powershell -ExecutionPolicy Bypass -File scripts/fetch-sherpa.ps1
+# 生成可选组件的 Release Assets（dist/：CUDA ZIP、角色分离 ZIP、SHA256SUMS.txt）
+powershell -ExecutionPolicy Bypass -File scripts/package-components.ps1
 # 2. 生成图标（需要 Python 和 Node.js）
 python scripts/generate-icon.py
 npx --yes "@tauri-apps/cli@^2" icon src-tauri/icons/icon.png
@@ -177,7 +187,8 @@ src-tauri/src/subtitle.rs  字幕解析/渲染、编码识别（SRT/VTT/ASS/TXT�
 src-tauri/src/translate.rs 在线翻译：分批、重试、断点、术语表、双语合并
 src-tauri/src/llama.rs     llama.cpp 本地服务管理（CUDA 优先，CPU 回退）
 src-tauri/src/diarize.rs   角色分离（sherpa-onnx）
-scripts/                   构建脚本（下载组件、图标、前端静态检查）
+src-tauri/src/components.rs 可选组件（CUDA / 角色分离）下载、校验与安装
+scripts/                   构建脚本（下载组件、打包可选组件、图标、前端静态检查）
 .github/workflows/         Windows 安装包自动构建
 ```
 

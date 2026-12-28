@@ -64,6 +64,7 @@ pub struct LlamaServer {
     child: Mutex<Child>,
     port: u16,
     client: reqwest::blocking::Client,
+    used_cuda: bool,
 }
 
 impl Drop for LlamaServer {
@@ -86,12 +87,27 @@ fn free_port() -> Result<u16, String> {
 }
 
 impl LlamaServer {
-    pub fn start(binary: &Path, model: &Path, mmproj: &Path) -> Result<Self, String> {
-        match Self::start_with_ngl(binary, model, mmproj, 99) {
-            Ok(server) => Ok(server),
+    /// Start llama-server. With a CUDA component directory, load
+    /// `ggml-cuda.dll` from there via GGML_BACKEND_PATH and try GPU layers
+    /// first, falling back to CPU if loading fails. Without a component,
+    /// run CPU-only (ngl 0) directly.
+    pub fn start(
+        binary: &Path,
+        model: &Path,
+        mmproj: &Path,
+        cuda_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        let Some(cuda_dir) = cuda_dir else {
+            return Self::start_with_ngl(binary, model, mmproj, 0, None);
+        };
+        match Self::start_with_ngl(binary, model, mmproj, 99, Some(cuda_dir)) {
+            Ok(mut server) => {
+                server.used_cuda = true;
+                Ok(server)
+            }
             Err(cuda_err) if !cuda_err.contains("加载模型超时") => {
-                // No usable CUDA: fall back to CPU (slower but still works).
-                Self::start_with_ngl(binary, model, mmproj, 0).map_err(|cpu_err| {
+                // CUDA component failed: fall back to CPU (slower but works).
+                Self::start_with_ngl(binary, model, mmproj, 0, None).map_err(|cpu_err| {
                     format!("CUDA 加载失败：{cuda_err}；CPU 回退也失败：{cpu_err}")
                 })
             }
@@ -99,14 +115,29 @@ impl LlamaServer {
         }
     }
 
+    pub fn uses_cuda(&self) -> bool {
+        self.used_cuda
+    }
+
     fn start_with_ngl(
         binary: &Path,
         model: &Path,
         mmproj: &Path,
         ngl: u32,
+        cuda_dir: Option<&Path>,
     ) -> Result<Self, String> {
         let port = free_port()?;
         let mut cmd = Command::new(binary);
+        if let Some(dir) = cuda_dir {
+            cmd.env("GGML_BACKEND_PATH", dir.join("ggml-cuda.dll"));
+            let mut paths = vec![dir.to_path_buf()];
+            if let Some(path) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&path));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
         // Newer llama.cpp releases ship a single `llama` binary with a
         // `serve` subcommand; older ones have `llama-server` directly.
         let stem = binary
@@ -150,6 +181,7 @@ impl LlamaServer {
             child: Mutex::new(child),
             port,
             client,
+            used_cuda: false,
         };
         server.wait_ready()?;
         Ok(server)
@@ -398,7 +430,7 @@ mod tests {
         let mmproj = PathBuf::from(std::env::var("GGUF_MMPROJ").unwrap());
         let wav = PathBuf::from(std::env::var("SAMPLE_WAV").unwrap());
         let samples = crate::pipeline::read_wav_samples(&wav).unwrap();
-        let server = LlamaServer::start(&binary, &model, &mmproj).unwrap();
+        let server = LlamaServer::start(&binary, &model, &mmproj, None).unwrap();
         let (text, language) = server
             .transcribe_segment(&samples, Some("English"))
             .unwrap();

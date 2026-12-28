@@ -70,6 +70,10 @@ const state = {
   runtime: null,
   gpuAvailable: null,
   modelPath: null,
+  components: null,
+  componentBusy: null,
+  componentProgress: 0,
+  cudaHintAction: "driver",
   mode: { f2: "bilingual", f3: "bilingual", settings: "bilingual" },
   burn: { preset: "classic", fontSize: 48, color: "" },
   features: {
@@ -546,20 +550,115 @@ function updateDownloadHints() {
   }
   const cudaHint = $("cuda-missing-hint");
   if (cudaHint) {
-    const cudaProblem = state.gpuAvailable === false || state.modelStatus.startsWith("error:");
-    cudaHint.classList.toggle("hidden", !cudaProblem);
+    let show = false;
+    if (state.gpuAvailable === false) {
+      state.cudaHintAction = "driver";
+      show = true;
+      $("cuda-hint-title").textContent = "未检测到可用的 NVIDIA 显卡";
+      $("cuda-hint-text").textContent =
+        "识别将使用 CPU（速度较慢）。如果电脑有 NVIDIA 显卡，请安装支持 CUDA 的显卡驱动。";
+      $("open-nvidia-driver").textContent = "打开 NVIDIA 驱动下载页";
+    } else if (state.components && !state.components.cudaReady) {
+      state.cudaHintAction = "download";
+      show = true;
+      $("cuda-hint-title").textContent = "未安装 CUDA 加速组件，当前使用 CPU 识别";
+      $("cuda-hint-text").textContent =
+        "下载安装 CUDA 加速组件后可使用 NVIDIA 显卡加速识别；组件体积较大，安装完成后下次任务自动生效。";
+      const busy = state.componentBusy === "cuda";
+      $("open-nvidia-driver").textContent = busy
+        ? (state.componentProgress ? "正在下载 " + state.componentProgress + "%" : "正在安装…")
+        : "下载并安装 CUDA 组件";
+    }
+    cudaHint.classList.toggle("hidden", !show);
   }
   const runtimeHint = $("runtime-missing-hint");
   if (runtimeHint && state.runtime) {
     const missing = [];
     if (!state.runtime.ffmpegReady) missing.push("ffmpeg");
-    if (!state.runtime.llamaReady) missing.push("llama.cpp CUDA 推理引擎");
-    if (!state.runtime.diarizerReady) missing.push("角色分离组件（sherpa-onnx）");
+    if (!state.runtime.llamaReady) missing.push("llama.cpp 推理引擎");
     runtimeHint.classList.toggle("hidden", missing.length === 0);
     if (missing.length) {
       $("runtime-missing-message").textContent =
-        `安装包缺少：${missing.join("、")}。请重新安装应用；角色分离模型已内置在安装包中，无需单独下载。`;
+        "安装包缺少：" + missing.join("、") + "。请重新安装应用。";
     }
+  }
+}
+
+function componentLabel(kind) {
+  return kind === "cuda" ? "CUDA 加速组件" : "角色分离组件";
+}
+
+function updateComponentUI() {
+  const comps = state.components;
+  if (!comps) return;
+  const render = (kind, ready) => {
+    const status = $("component-" + kind + "-status");
+    const download = $("component-" + kind + "-download");
+    const local = $("component-" + kind + "-local");
+    if (!status || !download || !local) return;
+    const busy = state.componentBusy === kind;
+    download.disabled = Boolean(state.componentBusy);
+    local.disabled = Boolean(state.componentBusy);
+    if (busy) {
+      if (state.componentProgress > 0) {
+        status.textContent = "下载中 " + state.componentProgress + "%";
+        download.textContent = "下载中 " + state.componentProgress + "%";
+      } else {
+        status.textContent = "正在安装…";
+        download.textContent = "安装中…";
+      }
+      return;
+    }
+    download.textContent = ready ? "重新下载安装" : "下载并安装";
+    if (ready) {
+      status.textContent = kind === "cuda" ? "已安装（下次任务使用显卡加速）" : "已安装";
+    } else {
+      status.textContent = kind === "cuda"
+        ? "未安装（当前使用 CPU 识别）"
+        : "未安装（开启角色分离前需要安装）";
+    }
+  };
+  render("cuda", Boolean(comps.cudaReady));
+  render("diarization", Boolean(comps.diarizationReady));
+}
+
+async function installComponent(kind, mode) {
+  if (state.componentBusy) {
+    showToast("已有组件正在安装，请稍候", "info");
+    return;
+  }
+  if (hasActiveWork()) {
+    showToast("有任务正在运行，请等任务结束后再安装组件", "info");
+    return;
+  }
+  state.componentBusy = kind;
+  state.componentProgress = 0;
+  updateComponentUI();
+  updateDownloadHints();
+  try {
+    let installed;
+    if (mode === "local") {
+      installed = await invoke("install_component_local", { kind });
+    } else {
+      await invoke("install_component_download", { kind });
+      installed = true;
+    }
+    if (!installed) return;
+    log(componentLabel(kind) + "安装完成", "info");
+    showToast(
+      kind === "cuda" ? "CUDA 加速组件已安装，下次任务将使用显卡" : "角色分离组件已安装",
+      "success"
+    );
+    await refreshSetup();
+  } catch (err) {
+    const label = componentLabel(kind);
+    log(label + "安装失败：" + err, "error");
+    showToast(label + "安装失败：" + err, "error");
+  } finally {
+    state.componentBusy = null;
+    state.componentProgress = 0;
+    updateComponentUI();
+    updateDownloadHints();
   }
 }
 
@@ -576,6 +675,10 @@ async function refreshSetup() {
   state.modelReady = info.model_ready;
   state.modelDescription = info.model_description || null;
   state.modelPath = info.model_path || null;
+  state.components = {
+    cudaReady: Boolean(info.cuda_ready),
+    diarizationReady: Boolean(info.diarizer_ready),
+  };
   state.runtime = {
     ffmpegReady: Boolean(info.ffmpeg_ready),
     llamaReady: Boolean(info.llama_ready),
@@ -586,11 +689,16 @@ async function refreshSetup() {
   $("model-description").textContent =
     info.model_description || (info.model_path ? "找不到模型文件，请重新选择" : "未配置");
   refreshModelStatus();
+  updateComponentUI();
   updateDownloadHints();
   if (!state.runtime.ffmpegReady || !state.runtime.llamaReady) {
     $("model-status").textContent = "安装包缺少运行组件，请重新安装应用。";
   } else if (info.model_ready && !state.modelStatus.startsWith("error:")) {
-    $("model-status").textContent = "模型文件已配置好，启动后加载到显卡；可在设置里手动释放，或设置空闲自动释放显存。";
+    $("model-status").textContent = state.components.cudaReady
+      ? (state.gpuAvailable === false
+        ? "未检测到可用的 NVIDIA 显卡，将使用 CPU 识别。"
+        : "模型文件已配置好，任务开始时会使用显卡加速；可在下方「可选组件」管理组件。")
+      : "模型文件已配置好；未安装 CUDA 加速组件，将使用 CPU 识别。";
   } else if (!info.model_ready) {
     $("model-status").textContent = info.model_path
       ? "找不到有效的模型文件，请重新选择模型文件夹，或从上方下载。"
@@ -616,7 +724,17 @@ $("pick-model-button").addEventListener("click", async () => {
 });
 
 $("open-gguf-download").addEventListener("click", () => openExternal("https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF"));
-$("open-nvidia-driver").addEventListener("click", () => openExternal("https://www.nvidia.com/en-us/drivers/"));
+$("open-nvidia-driver").addEventListener("click", () => {
+  if (state.cudaHintAction === "download") installComponent("cuda", "download");
+  else openExternal("https://www.nvidia.com/en-us/drivers/");
+});
+$("component-cuda-download").addEventListener("click", () => installComponent("cuda", "download"));
+$("component-cuda-local").addEventListener("click", () => installComponent("cuda", "local"));
+$("component-diarization-download").addEventListener("click", () => installComponent("diarization", "download"));
+$("component-diarization-local").addEventListener("click", () => installComponent("diarization", "local"));
+$("open-release-page").addEventListener("click", () =>
+  openExternal("https://github.com/chenheliar/qwen3-asr-subtitle/releases/latest")
+);
 
 // -------------------------------------------------------------- language ----
 function selectLanguage(language) {
@@ -731,6 +849,13 @@ function syncDiarizationControls() {
   $("diarization-speakers").disabled = !state.recognition.diarization;
 }
 $("diarization-check").addEventListener("change", (e) => {
+  if (e.target.checked && state.components && !state.components.diarizationReady) {
+    e.target.checked = false;
+    state.recognition.diarization = false;
+    syncDiarizationControls();
+    showToast("请先在「可选组件」中下载安装角色分离组件", "info");
+    return;
+  }
   state.recognition.diarization = e.target.checked;
   syncDiarizationControls();
   saveRecognitionSettings();
@@ -2604,6 +2729,15 @@ async function initEvents() {
   await listen("model-status", (event) => {
     state.modelStatus = event.payload.status;
     refreshModelStatus();
+  });
+  await listen("component-progress", (event) => {
+    const p = event.payload || {};
+    if (!state.componentBusy || p.kind !== state.componentBusy) return;
+    const total = Number(p.total) || 0;
+    const done = Number(p.downloaded) || 0;
+    if (total > 0) state.componentProgress = Math.min(100, Math.round((done / total) * 100));
+    updateComponentUI();
+    updateDownloadHints();
   });
   await listen("app-log", (event) => {
     const payload = event.payload || {};

@@ -5,6 +5,7 @@
 //! bundled llama.cpp CUDA engine, ffmpeg and speaker diarization). The
 //! only thing the user configures after installing is the GGUF model folder.
 
+mod components;
 mod config;
 mod diarize;
 mod llama;
@@ -140,6 +141,8 @@ struct SetupState {
     model_ready: bool,
     ffmpeg_ready: bool,
     llama_ready: bool,
+    /// Optional CUDA component installed in app data.
+    cuda_ready: bool,
     diarizer_ready: bool,
     asr_model_path: Option<String>,
     /// Human-readable model kind, e.g. "GGUF 量化模型：...Q8_0.gguf".
@@ -300,11 +303,28 @@ fn ffmpeg_path(app: &AppHandle) -> Option<PathBuf> {
 }
 
 fn diarizer_for(app: &AppHandle) -> Option<diarize::Diarizer> {
+    if let Ok(data_dir) = app_data_dir(app) {
+        if let Ok(dir) = components::component_dir(&data_dir, components::DIARIZATION_KIND) {
+            if let Some(diarizer) = diarize::find_diarizer_in_dir(&dir) {
+                return Some(diarizer);
+            }
+        }
+    }
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
     let resource_dir = app.path().resource_dir().ok();
     diarize::find_diarizer(exe_dir.as_deref(), resource_dir.as_deref())
+}
+
+fn cuda_component_dir(app: &AppHandle) -> Option<PathBuf> {
+    let data_dir = app_data_dir(app).ok()?;
+    let dir = components::component_dir(&data_dir, components::CUDA_KIND).ok()?;
+    if components::dir_ready(&dir, components::CUDA_KIND) {
+        Some(dir)
+    } else {
+        None
+    }
 }
 
 fn llama_server_path(app: &AppHandle) -> Option<PathBuf> {
@@ -327,6 +347,7 @@ fn get_setup_state(
         model_ready: model.is_some(),
         ffmpeg_ready: ffmpeg_path(&app).is_some(),
         llama_ready: llama_server_path(&app).is_some(),
+        cuda_ready: components::cuda_ready(&data_dir),
         diarizer_ready: diarizer_for(&app).is_some(),
         model_description: model.as_ref().map(|m| m.describe()),
         asr_model_path: model.map(|m| m.describe()).or_else(|| configured.clone()),
@@ -823,6 +844,97 @@ fn release_model(app: AppHandle, state: State<'_, AppState>) -> Result<bool, Str
     Ok(had_model)
 }
 
+fn ensure_no_active_jobs(state: &AppState) -> Result<(), String> {
+    if state.jobs.lock().map(|jobs| !jobs.is_empty()).unwrap_or(false) {
+        return Err("有任务正在运行，请等任务结束后再安装组件。".to_string());
+    }
+    Ok(())
+}
+
+fn prepare_component_install(app: &AppHandle, state: &AppState, kind: &str) {
+    if kind == components::CUDA_KIND {
+        state.warmup_generation.fetch_add(1, Ordering::SeqCst);
+        match state.llama.lock() {
+            Ok(mut guard) => {
+                guard.take();
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().take();
+            }
+        }
+        llama::kill_resident_server();
+        set_model_status(app, "unloaded");
+    }
+}
+
+#[tauri::command]
+async fn install_component_download(app: AppHandle, kind: String) -> Result<(), String> {
+    let kind = kind.to_ascii_lowercase();
+    components::asset_name(&kind)?;
+    {
+        let state = app.state::<AppState>();
+        ensure_no_active_jobs(&state)?;
+        prepare_component_install(&app, &state, &kind);
+    }
+    let data_dir = app_data_dir(&app)?;
+    let kind_work = kind.clone();
+    let kind_event = kind.clone();
+    let emitter = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        components::download_and_install(&data_dir, &kind_work, |downloaded, total| {
+            let _ = emitter.emit(
+                "component-progress",
+                serde_json::json!({
+                    "kind": kind_event.as_str(),
+                    "downloaded": downloaded,
+                    "total": total,
+                }),
+            );
+        })
+    })
+    .await
+    .map_err(|e| format!("组件下载任务异常：{e}"))??;
+    log_event(&app, "info", format!("可选组件已下载并安装：{kind}"));
+    Ok(())
+}
+
+#[tauri::command]
+async fn install_component_local(
+    app: AppHandle,
+    kind: String,
+    path: Option<String>,
+) -> Result<bool, String> {
+    let kind = kind.to_ascii_lowercase();
+    components::asset_name(&kind)?;
+    let zip_path = if let Some(path) = path.filter(|p| !p.trim().is_empty()) {
+        PathBuf::from(path)
+    } else {
+        let Some(file) = rfd::AsyncFileDialog::new()
+            .set_title("选择组件 ZIP 压缩包")
+            .add_filter("ZIP 压缩包", &["zip"])
+            .pick_file()
+            .await
+        else {
+            return Ok(false);
+        };
+        file.path().to_path_buf()
+    };
+    {
+        let state = app.state::<AppState>();
+        ensure_no_active_jobs(&state)?;
+        prepare_component_install(&app, &state, &kind);
+    }
+    let data_dir = app_data_dir(&app)?;
+    let kind_work = kind.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        components::install_zip_file(&data_dir, &kind_work, &zip_path)
+    })
+    .await
+    .map_err(|e| format!("组件安装任务异常：{e}"))??;
+    log_event(&app, "info", format!("可选组件已从本地 ZIP 安装：{kind}"));
+    Ok(true)
+}
+
 #[tauri::command]
 async fn export_diagnostics(app: AppHandle, log_text: String) -> Result<Option<String>, String> {
     let data_dir = app_data_dir(&app)?;
@@ -940,11 +1052,12 @@ fn is_allowed_download_url(url: &str) -> bool {
     {
         return false;
     }
-    const ALLOWED: [&str; 4] = [
+    const ALLOWED: [&str; 5] = [
         "https://huggingface.co/",
         "https://modelscope.cn/",
         "https://www.nvidia.com/",
         "https://www.nvidia.cn/",
+        "https://github.com/chenheliar/qwen3-asr-subtitle/releases/",
     ];
     ALLOWED.iter().any(|prefix| url.starts_with(prefix))
 }
@@ -1010,7 +1123,13 @@ fn load_llama(
     set_status_if_current(app, state, generation, "loading");
     let binary = llama_server_path(app)
         .ok_or_else(|| "安装包里缺少 llama.cpp 引擎，请重新安装应用。".to_string())?;
-    log_event(app, "info", "正在把 GGUF 量化模型加载到显卡…");
+    let cuda_dir = cuda_component_dir(app);
+    if cuda_dir.is_some() {
+        log_event(app, "info", "检测到 CUDA 加速组件，优先使用显卡推理。");
+    } else {
+        log_event(app, "info", "未安装 CUDA 加速组件，使用 CPU 推理（速度较慢）。");
+    }
+    log_event(app, "info", "正在加载 GGUF 量化模型…");
     log_event(
         app,
         "debug",
@@ -1022,13 +1141,17 @@ fn load_llama(
         ),
     );
     let started = std::time::Instant::now();
-    match llama::LlamaServer::start(&binary, model, mmproj) {
+    match llama::LlamaServer::start(&binary, model, mmproj, cuda_dir.as_deref()) {
         Ok(server) => {
+            if cuda_dir.is_some() && !server.uses_cuda() {
+                log_event(app, "warn", "CUDA 加速组件加载失败，已回退到 CPU 推理。");
+            }
             log_event(
                 app,
                 "info",
                 format!(
-                    "llama-server 已就绪（耗时 {:.1} 秒）",
+                    "llama-server 已就绪（{}，耗时 {:.1} 秒）",
+                    if server.uses_cuda() { "CUDA" } else { "CPU" },
                     started.elapsed().as_secs_f64()
                 ),
             );
@@ -1096,7 +1219,7 @@ fn warm_up_model(app: &AppHandle) {
         }
         match result {
             Ok(()) => {
-                log_event(&app_handle, "info", "模型预加载完成，已常驻显卡。");
+                log_event(&app_handle, "info", "模型预加载完成。");
                 set_model_status(&app_handle, "resident")
             }
             Err(message) => {
@@ -1173,7 +1296,7 @@ fn build_diarizer(
     if recognition.diarization {
         diarizer_for(app)
             .map(Some)
-            .ok_or_else(|| "缺少角色分离组件（sherpa-onnx），请重新安装应用。".to_string())
+            .ok_or_else(|| "未安装角色分离组件，请在设置「识别模型」页的「可选组件」中下载安装。".to_string())
     } else {
         Ok(None)
     }
@@ -2264,6 +2387,8 @@ pub fn run() {
             notify_done,
             set_keep_awake,
             release_model,
+            install_component_download,
+            install_component_local,
             export_diagnostics,
             discard_translation_checkpoint,
             open_folder,
@@ -2339,6 +2464,12 @@ mod download_url_tests {
         ));
         assert!(super::is_allowed_download_url(
             "https://www.nvidia.com/en-us/drivers/"
+        ));
+        assert!(super::is_allowed_download_url(
+            "https://github.com/chenheliar/qwen3-asr-subtitle/releases/latest"
+        ));
+        assert!(!super::is_allowed_download_url(
+            "https://github.com/other/repo/releases/latest"
         ));
         assert!(!super::is_allowed_download_url("http://huggingface.co/x"));
         assert!(!super::is_allowed_download_url("https://evil.example/x"));

@@ -500,6 +500,10 @@ textarea { resize: vertical; padding: 8px 10px; line-height: 1.65; }
 .log-details summary::-webkit-details-marker { display: none; }
 .log-details summary::before { content: ""; width: 0; height: 0; border-top: 4px solid transparent; border-bottom: 4px solid transparent; border-left: 5px solid currentColor; transition: transform var(--motion-fast) var(--motion-ease); }
 .log-details[open] summary::before { transform: rotate(90deg); }
+.component-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 0; border-top: 1px solid var(--border); }
+.component-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.component-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.component-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
 .log-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 6px 0 2px; }
 .log-hint { color: var(--muted-foreground); font-size: 11px; line-height: 1.5; }
 .log-details pre {

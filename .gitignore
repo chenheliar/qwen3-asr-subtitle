@@ -12,6 +12,9 @@ src-tauri/binaries/sherpa/
 # Generated icons (see scripts/generate-icon.py + `cargo tauri icon`)
 src-tauri/icons/
 
+# Generated release assets (installer + optional component zips)
+dist/
+
 # Model weights are configured by the user, never committed
 models/
 *.safetensors

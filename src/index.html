@@ -456,8 +456,8 @@
             <div class="notice notice-warning hidden" id="cuda-missing-hint" role="status">
               <span class="notice-icon"><svg class="icon" aria-hidden="true"><use href="#i-alert"></use></svg></span>
               <div class="notice-body">
-                <strong>未检测到可用的 NVIDIA 显卡或驱动</strong>
-                <p>识别会优先使用 NVIDIA CUDA 推理；没有可用 CUDA 时会自动回退到 CPU，速度会明显变慢。建议安装支持 CUDA 的 NVIDIA 驱动。</p>
+                <strong id="cuda-hint-title">未检测到可用的 NVIDIA 显卡</strong>
+                <p id="cuda-hint-text">识别将使用 CPU（速度较慢）。如电脑有 NVIDIA 显卡，请安装支持 CUDA 的显卡驱动。</p>
                 <div class="notice-actions">
                   <button class="btn btn-primary" id="open-nvidia-driver" type="button">打开 NVIDIA 驱动下载页</button>
                 </div>
@@ -472,7 +472,7 @@
             </div>
             <section class="card settings-card">
               <h3>识别模型</h3>
-              <p class="card-desc">应用、ffmpeg、llama.cpp CUDA 推理引擎和角色分离组件都已经装好了，只差 GGUF 模型文件。</p>
+              <p class="card-desc">应用和 ffmpeg 已内置；GGUF 识别模型需要单独下载。CUDA 显卡加速和角色分离为可选组件，可在下方按需下载。</p>
               <div class="field">
                 <span class="field-label">模型文件夹</span>
                 <span class="field-value path-text" id="model-path">尚未配置</span>
@@ -493,6 +493,35 @@
               </div>
               <p class="status" id="model-status"></p>
               <p class="card-desc">只支持 GGUF 量化模型：包含主模型和 <code>mmproj</code> 两个 <code>.gguf</code> 文件（Q8_0 合计约 2.4 GB），放在同一文件夹即可。没有模型时上方会显示下载入口；下载后点击「选择…」选中模型文件夹或它的上一级。</p>
+            </section>
+
+            <section class="card settings-card" id="optional-components-card">
+              <h3>可选组件</h3>
+              <p class="card-desc">基础安装包只带 CPU 识别。CUDA 加速组件（启用 NVIDIA 显卡加速）和角色分离组件按需下载，安装后立即生效（CUDA 组件在下次任务生效）。组件会安装到应用数据目录。</p>
+              <div class="component-row">
+                <div class="component-info">
+                  <strong>CUDA 加速组件</strong>
+                  <span class="field-hint" id="component-cuda-status">未安装（当前使用 CPU 识别）</span>
+                </div>
+                <div class="component-actions">
+                  <button class="btn btn-primary" id="component-cuda-download" type="button">下载并安装</button>
+                  <button class="btn" id="component-cuda-local" type="button">从本地 ZIP 安装…</button>
+                </div>
+              </div>
+              <div class="component-row">
+                <div class="component-info">
+                  <strong>角色分离组件</strong>
+                  <span class="field-hint" id="component-diarization-status">未安装（开启角色分离前需要安装）</span>
+                </div>
+                <div class="component-actions">
+                  <button class="btn btn-primary" id="component-diarization-download" type="button">下载并安装</button>
+                  <button class="btn" id="component-diarization-local" type="button">从本地 ZIP 安装…</button>
+                </div>
+              </div>
+              <div class="component-footer">
+                <span class="field-hint">组件托管在 GitHub Release 的 Assets 中。自动下载失败时，可到 Releases 页面手动下载对应 ZIP，再用「从本地 ZIP 安装…」。</span>
+                <button class="btn" id="open-release-page" type="button">打开 Releases 页面</button>
+              </div>
             </section>
 
             <section class="card settings-card">
@@ -528,7 +557,7 @@
                   </div>
                 </div>
               </div>
-              <p class="card-desc">角色分离组件和模型（sherpa-onnx、pyannote 分割模型、3D-Speaker 声纹模型）已经内置在安装包里，无需额外下载。开启后会先在本机区分说话人，再给每条字幕加上说话人标注；会增加一些处理时间。</p>
+              <p class="card-desc">角色分离需要先在「可选组件」中下载安装（sherpa-onnx、pyannote 分割模型、3D-Speaker 声纹模型）。开启后会先在本机区分说话人，再给每条字幕加上说话人标注；会增加一些处理时间。</p>
             </section>
 
             <section class="card settings-card">
