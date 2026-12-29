@@ -1081,7 +1081,7 @@ function providerLabel(feature) {
   const name = PROVIDER_NAMES[state.translation.provider] || state.translation.provider;
   const select = feature ? $(`model-${feature}`) : null;
   const selected = select ? select.value : "";
-  const model = selected || state.translation.model || PROVIDER_DEFAULT_MODELS[state.translation.provider];
+  const model = selected || (state.translation.model ? String(state.translation.model).trim() : "");
   return model ? `${name} · ${model}` : name;
 }
 function refreshProviderLabels() {
@@ -1179,7 +1179,9 @@ function collectTranslationSettings() {
     ? checks.filter((item) => item.checked).map((item) => item.value)
     : normalizeTranslationModels(state.translation && state.translation.models);
   const modelInput = $("translation-model");
-  if (!modelInput.value.trim() && models.length) modelInput.value = models[0];
+  if (!modelInput.value.trim()) {
+    modelInput.value = models[0] || recommendedTranslationModel($("provider").value);
+  }
   return {
     enabled: true,
     provider: $("provider").value,
