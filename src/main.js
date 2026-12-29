@@ -976,10 +976,13 @@ async function saveRecognitionSettings() {
   }
 }
 function applyRecognitionSettings(settings) {
+  const outputDir = String(settings.output_dir || "").trim() ? settings.output_dir : null;
+  const outputDirMode =
+    settings.output_dir_mode === "custom" && outputDir ? "custom" : "beside";
   state.recognition = {
     silence_profile: settings.silence_profile || "standard",
-    output_dir_mode: settings.output_dir_mode || "beside",
-    output_dir: settings.output_dir || null,
+    output_dir_mode: outputDirMode,
+    output_dir: outputDir,
     diarization: Boolean(settings.diarization),
     diarization_speakers: Number(settings.diarization_speakers) || 0,
   };
@@ -1023,19 +1026,33 @@ document.querySelectorAll("#silence-row .chip").forEach((btn) => {
     saveRecognitionSettings();
   });
 });
+async function chooseOutputDir() {
+  try {
+    return await invoke("pick_folder", { title: "选择字幕输出文件夹" });
+  } catch (err) {
+    log(`选择字幕输出文件夹失败：${err}`, "error");
+    showToast(`选择字幕输出文件夹失败：${err}`, "error");
+    return null;
+  }
+}
 document.querySelectorAll("#output-dir-row .chip").forEach((btn) => {
   btn.addEventListener("click", async () => {
-    state.recognition.output_dir_mode = btn.dataset.outputDir;
-    if (btn.dataset.outputDir === "custom" && !state.recognition.output_dir) {
-      const picked = await invoke("pick_folder", { title: "选择字幕输出文件夹" });
-      if (picked) state.recognition.output_dir = picked;
+    const mode = btn.dataset.outputDir;
+    if (mode === "custom" && !state.recognition.output_dir) {
+      const picked = await chooseOutputDir();
+      if (!picked) {
+        applyRecognitionSettings(state.recognition);
+        return;
+      }
+      state.recognition.output_dir = picked;
     }
+    state.recognition.output_dir_mode = mode;
     applyRecognitionSettings(state.recognition);
     saveRecognitionSettings();
   });
 });
 $("pick-output-dir").addEventListener("click", async () => {
-  const picked = await invoke("pick_folder", { title: "选择字幕输出文件夹" });
+  const picked = await chooseOutputDir();
   if (!picked) return;
   state.recognition.output_dir = picked;
   state.recognition.output_dir_mode = "custom";
