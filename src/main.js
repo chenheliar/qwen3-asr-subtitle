@@ -905,10 +905,12 @@ for (const f of ["f1", "f2"]) {
     });
   });
   $(`language-more-${f}`).addEventListener("change", (e) => {
-    if (e.target.value) {
-      selectLanguage(e.target.value);
-      saveUiPrefs();
+    if (!e.target.value) {
+      selectLanguage(state.language);
+      return;
     }
+    selectLanguage(e.target.value);
+    saveUiPrefs();
   });
 }
 
