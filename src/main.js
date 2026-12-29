@@ -2,7 +2,7 @@
 // so no bundler / npm build step is needed.
 //
 // Layout: left navigation with three features plus settings.
-//   f1 视频生成字幕 / f2 视频生成翻译字幕 / f3 字幕翻译 / f4 字幕压进视频
+//   f1 视频生成字幕（可选翻译、可选压制）/ f3 字幕翻译 / f4 字幕压进视频
 // Each feature keeps its own queue; jobs run one at a time globally
 // (frontend scheduler) so they never fight over the GPU. The model
 // stays resident in the backend from startup until exit.
@@ -37,10 +37,11 @@ const PROVIDER_DEFAULT_MODELS = {
 const MAX_CONCURRENCY_LIMIT = 8;
 const JOB_KIND_TO_FEATURE = {
   transcribe: "f1",
-  f2_recognize: "f2",
-  f2_translate: "f2",
+  f2_recognize: "f1",
+  f2_translate: "f1",
   subtitle_translation: "f3",
 };
+const FEATURE_IDS = ["f1", "f3", "f4"];
 const LOG_LEVELS = { debug: 0, info: 1, warn: 2, error: 3 };
 const LOG_LABELS = { debug: "调试", info: "信息", warn: "警告", error: "错误" };
 
@@ -64,6 +65,7 @@ const state = {
     diarization: false,
     diarization_speakers: 0,
   },
+  videoOptions: { translate: false, burn: false },
   bilingualOrder: "original_first",
   ui: { f2_target: null, f3_target: null, f2_mode: null, f3_mode: null, f2_model: null, f3_model: null },
   fetchedModels: [],
@@ -79,7 +81,6 @@ const state = {
   burn: { preset: "classic", fontSize: 48, color: "" },
   features: {
     f1: { items: new Map(), lastOutputDir: null },
-    f2: { items: new Map(), lastOutputDir: null },
     f3: { items: new Map(), lastOutputDir: null },
     f4: { items: new Map(), lastOutputDir: null },
   },
@@ -488,8 +489,8 @@ function etaText(job, percent) {
 // ------------------------------------------------------------ navigation ----
 function showPage(page) {
   state.page = page;
-  const titles = { f1: "视频生成字幕", f2: "视频生成翻译字幕", f3: "字幕翻译", f4: "字幕压进视频", settings: "设置" };
-  for (const p of ["f1", "f2", "f3", "f4", "settings"]) {
+  const titles = { f1: "视频生成字幕", f3: "字幕翻译", f4: "字幕压进视频", settings: "设置" };
+  for (const p of [...FEATURE_IDS, "settings"]) {
     $(`page-${p}`).classList.toggle("hidden", p !== page);
     const nav = $(`nav-${p}`);
     nav.classList.toggle("on", p === page);
@@ -889,7 +890,7 @@ $("open-release-page").addEventListener("click", () =>
 // -------------------------------------------------------------- language ----
 function selectLanguage(language) {
   state.language = language;
-  for (const f of ["f1", "f2"]) {
+  for (const f of ["f1"]) {
     document.querySelectorAll(`#language-row-${f} .chip`).forEach((btn) => {
       btn.classList.toggle("selected", btn.dataset.language === language);
     });
@@ -897,7 +898,7 @@ function selectLanguage(language) {
     more.value = [...more.options].some((o) => o.value === language) ? language : "";
   }
 }
-for (const f of ["f1", "f2"]) {
+for (const f of ["f1"]) {
   document.querySelectorAll(`#language-row-${f} .chip`).forEach((btn) => {
     btn.addEventListener("click", () => {
       selectLanguage(btn.dataset.language);
@@ -920,6 +921,7 @@ function selectFormat(format) {
   document.querySelectorAll("#format-row .chip").forEach((btn) => {
     btn.classList.toggle("selected", btn.dataset.format === format);
   });
+  syncVideoPipelineUI();
 }
 document.querySelectorAll("#format-row .chip").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -927,6 +929,76 @@ document.querySelectorAll("#format-row .chip").forEach((btn) => {
     saveUiPrefs();
   });
 });
+
+// ------------------------------------------------------- video pipeline ----
+function normalizeVideoPipeline(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const style = raw.burnStyle && typeof raw.burnStyle === "object" ? raw.burnStyle : null;
+  return {
+    translate: Boolean(raw.translate),
+    burn: Boolean(raw.burn),
+    format: ["srt", "vtt", "ass", "txt"].includes(raw.format) ? raw.format : null,
+    burnStyle: style
+      ? {
+          burnPreset: BURN_PRESET_TOKENS[style.burnPreset] ? style.burnPreset : "classic",
+          fontSize: Math.max(24, Math.min(96, Math.round(Number(style.fontSize) || 48))),
+          fontColor: normalizeBurnColor(style.fontColor) || "",
+        }
+      : null,
+  };
+}
+function videoPipelineSummary(pipeline) {
+  if (!pipeline) return "";
+  if (pipeline.translate && pipeline.burn) return "识别 → 翻译 → 压制视频";
+  if (pipeline.translate) return "识别 → 翻译";
+  if (pipeline.burn) return "识别 → 压制视频";
+  return "仅生成原文字幕";
+}
+function applyVideoPipelineToItem(item, pipeline) {
+  item.pipeline = normalizeVideoPipeline(pipeline);
+  if (item.sub && item.pipeline) item.sub.textContent = videoPipelineSummary(item.pipeline);
+}
+function currentVideoPipelineOptions() {
+  return {
+    translate: Boolean(state.videoOptions.translate),
+    burn: Boolean(state.videoOptions.burn),
+    format: state.format,
+    burnStyle: burnStyleParams(),
+  };
+}
+function syncVideoPipelineUI() {
+  const translateToggle = $("video-translate-toggle");
+  const burnToggle = $("video-burn-toggle");
+  const translateRow = $("translate-row-f1");
+  const burnRow = $("burn-row-f1");
+  if (!translateToggle || !burnToggle || !translateRow || !burnRow) return;
+  const txtFormat = state.format === "txt";
+  if (txtFormat && state.videoOptions.burn) state.videoOptions.burn = false;
+  translateToggle.checked = state.videoOptions.translate;
+  burnToggle.checked = state.videoOptions.burn;
+  burnToggle.disabled = txtFormat;
+  translateRow.classList.toggle("hidden", !state.videoOptions.translate);
+  burnRow.classList.toggle("hidden", !state.videoOptions.burn);
+  const hint = $("video-burn-hint");
+  if (hint) hint.textContent = txtFormat ? "TXT 字幕不能压进视频，请先在设置中改为 SRT / VTT / ASS。" : "";
+  const burnLabel = burnToggle.closest(".switch-label");
+  if (burnLabel) burnLabel.classList.toggle("disabled", txtFormat);
+}
+$("video-translate-toggle").addEventListener("change", (e) => {
+  state.videoOptions.translate = e.target.checked;
+  syncVideoPipelineUI();
+});
+$("video-burn-toggle").addEventListener("change", (e) => {
+  if (e.target.checked && !BURNABLE_EXTENSIONS.has(state.format)) {
+    state.videoOptions.burn = false;
+    syncVideoPipelineUI();
+    showToast("TXT 字幕不能压进视频，请先在设置中改为 SRT / VTT / ASS。", "info");
+    return;
+  }
+  state.videoOptions.burn = e.target.checked;
+  syncVideoPipelineUI();
+});
+
 $("overwrite-check").addEventListener("change", (e) => {
   state.overwrite = e.target.checked;
   saveUiPrefs();
@@ -1432,10 +1504,14 @@ function updateBurnPreview() {
   preview.className = `burn-preview burn-style-preview preset-${state.burn.preset}`;
   preview.style.color = state.burn.color;
   text.style.fontSize = `${Math.max(14, Math.round(state.burn.fontSize * 0.46))}px`;
-  const sizeInput = $("burn-font-size");
-  if (sizeInput && document.activeElement !== sizeInput) sizeInput.value = String(state.burn.fontSize);
-  const colorInput = $("burn-color");
-  if (colorInput) colorInput.value = state.burn.color.toLowerCase();
+  for (const id of ["burn-font-size", "burn-font-size-f1"]) {
+    const input = $(id);
+    if (input && document.activeElement !== input) input.value = String(state.burn.fontSize);
+  }
+  for (const id of ["burn-color", "burn-color-f1"]) {
+    const input = $(id);
+    if (input) input.value = state.burn.color.toLowerCase();
+  }
   const hexInput = $("burn-color-hex");
   if (hexInput && document.activeElement !== hexInput) hexInput.value = state.burn.color;
 }
@@ -1457,12 +1533,38 @@ function selectBurnPreset(preset, opts) {
     btn.classList.toggle("selected", active);
     btn.setAttribute("aria-checked", String(active));
   });
+  const compactPreset = $("burn-preset-f1");
+  if (compactPreset) compactPreset.value = next;
   if (!opts || opts.resetColor !== false) {
     const presetColor = normalizeBurnColor(burnPresetColor(next));
     if (presetColor) state.burn.color = presetColor;
   }
   updateBurnPreview();
   if (opts && opts.persist) saveUiPrefs();
+}
+
+function bindBurnSizeInput(input) {
+  if (!input) return;
+  input.addEventListener("input", () => {
+    const value = Number(input.value);
+    if (!Number.isFinite(value)) return;
+    state.burn.fontSize = Math.max(24, Math.min(96, Math.round(value)));
+    updateBurnPreview();
+    saveUiPrefs();
+  });
+  input.addEventListener("change", () => {
+    const value = Number(input.value);
+    state.burn.fontSize = Number.isFinite(value) ? Math.max(24, Math.min(96, Math.round(value))) : 48;
+    input.value = String(state.burn.fontSize);
+    updateBurnPreview();
+    saveUiPrefs();
+  });
+}
+
+function bindBurnColorInput(input) {
+  if (!input) return;
+  input.addEventListener("input", () => setBurnColor(input.value, true));
+  input.addEventListener("change", () => setBurnColor(input.value, true));
 }
 
 function initBurnStyleUI() {
@@ -1477,22 +1579,16 @@ function initBurnStyleUI() {
   document.querySelectorAll("#burn-preset-grid .burn-preset").forEach((btn) => {
     btn.addEventListener("click", () => selectBurnPreset(btn.dataset.burnPreset, { resetColor: true, persist: true }));
   });
-  sizeInput.addEventListener("input", () => {
-    const value = Number(sizeInput.value);
-    if (!Number.isFinite(value)) return;
-    state.burn.fontSize = Math.max(24, Math.min(96, Math.round(value)));
-    updateBurnPreview();
-    saveUiPrefs();
-  });
-  sizeInput.addEventListener("change", () => {
-    const value = Number(sizeInput.value);
-    state.burn.fontSize = Number.isFinite(value) ? Math.max(24, Math.min(96, Math.round(value))) : 48;
-    sizeInput.value = String(state.burn.fontSize);
-    updateBurnPreview();
-    saveUiPrefs();
-  });
-  colorInput.addEventListener("input", () => setBurnColor(colorInput.value, true));
-  colorInput.addEventListener("change", () => setBurnColor(colorInput.value, true));
+  bindBurnSizeInput(sizeInput);
+  bindBurnColorInput(colorInput);
+  bindBurnSizeInput($("burn-font-size-f1"));
+  bindBurnColorInput($("burn-color-f1"));
+  const compactPreset = $("burn-preset-f1");
+  if (compactPreset) {
+    compactPreset.addEventListener("change", (e) => {
+      selectBurnPreset(e.target.value, { resetColor: true, persist: true });
+    });
+  }
   hexInput.addEventListener("input", () => {
     if (normalizeBurnColor(hexInput.value)) setBurnColor(hexInput.value, true);
   });
@@ -1542,10 +1638,11 @@ function updateFeatureTotal(feature) {
   const title = failed || cancelled ? "全部结束" : "全部完成";
   el.textContent = `${title} · 共 ${items.length} 个任务，总耗时 ${formatDuration(totalMs)}（${parts.join("，")}）`;
 }
-async function openOutputFolder(item) {
-  if (!item.output) return;
+async function openOutputFolder(item, target) {
+  const output = target || item.output;
+  if (!output) return;
   try {
-    await invoke("open_folder", { path: dirName(item.output) });
+    await invoke("open_folder", { path: dirName(output) });
   } catch (err) {
     log(`打开输出目录失败：${err}`, "error");
     setStatus(item.feature, `打开输出目录失败：${err}`);
@@ -1643,24 +1740,39 @@ function renderItemActions(item) {
       }, "play"),
     );
   }
-  if (item.status === "done" && item.output && SUBTITLE_EXTENSIONS.has(extension(item.output))) {
+  if (feature === "f1") {
+    const subtitlePath = item.subtitle || (item.output && SUBTITLE_EXTENSIONS.has(extension(item.output)) ? item.output : null);
+    const canPreview = item.status === "done" || item.status === "error" || item.status === "cancelled";
+    if (canPreview && subtitlePath) {
+      item.actionsEl.appendChild(
+        makeButton("预览编辑", "", () => openEditor(subtitlePath), "edit"));
+    }
+    if (item.status === "done" && subtitlePath && BURNABLE_EXTENSIONS.has(extension(subtitlePath))) {
+      if (item.output !== subtitlePath) {
+        item.actionsEl.appendChild(
+          makeButton("再次压字幕", "", () => enqueueBurn(item, subtitlePath), "film"));
+      } else {
+        item.actionsEl.appendChild(
+          makeButton("烧录到视频", "", () => enqueueBurn(item), "film"));
+      }
+    }
+  } else if (feature === "f3" && item.status === "done" && item.output && SUBTITLE_EXTENSIONS.has(extension(item.output))) {
     item.actionsEl.appendChild(
       makeButton("预览编辑", "", () => openEditor(item.output), "edit"));
-  }
-  if ((feature === "f1" || feature === "f2") && item.status === "done" &&
-      item.output && BURNABLE_EXTENSIONS.has(extension(item.output))) {
-    item.actionsEl.appendChild(
-      makeButton("烧录到视频", "", () => enqueueBurn(item), "film"));
-  }
-  if (feature === "f4" && item.status === "done" && item.subtitle) {
+  } else if (feature === "f4" && item.status === "done" && item.subtitle) {
     item.actionsEl.append(
       makeButton("再次压字幕", "", () => enqueueBurn(item, item.subtitle), "film"),
       makeButton("更换字幕", "", () => chooseSubtitleForBurnItem(item), "file"),
     );
   }
-  if (item.status === "done" && item.output) {
+  const dirTarget = item.status === "done"
+    ? item.output
+    : (item.feature === "f1" && (item.status === "error" || item.status === "cancelled")
+        ? (item.output || item.subtitle)
+        : null);
+  if (dirTarget) {
     item.actionsEl.appendChild(
-      makeButton("打开目录", "", () => openOutputFolder(item), "folder"));
+      makeButton("打开目录", "", () => openOutputFolder(item, dirTarget), "folder"));
   }
   if (item.status === "error" || item.status === "cancelled") {
     if (item.status === "error" && item.error) {
@@ -1696,7 +1808,8 @@ function addQueueItem(feature, path) {
   $(`queue-${feature}`).appendChild(li);
   const item = {
     feature, path, li, badge, sub, time, actionsEl,
-    status: "queued", output: null, audioTrack: 0, tracks: null,
+    status: "queued", output: null, subtitle: null, pipeline: null,
+    audioTrack: 0, tracks: null,
     snapshot: null, runningJobId: null, removed: false,
     startedAt: null, finishedAt: null, error: null, _subBeforeError: null,
   };
@@ -1708,7 +1821,7 @@ function addQueueItem(feature, path) {
 
 function removeItem(item) {
   if (item.removed) return;
-  if (item.feature === "f2") discardF2Pending(item.path);
+  if (item.feature === "f1" && item.pipeline && item.pipeline.translate) discardF2Pending(item.path);
   else if (item.feature === "f3") discardTranslationCheckpoint(item.path);
   item.removed = true;
   const wasRunning = Boolean(item.runningJobId);
@@ -1734,15 +1847,17 @@ function retryItem(item) {
     showBurnWaiting(item);
     return;
   }
-  if (item.feature === "f2") {
+  if (item.feature === "f1" && item.pipeline && item.pipeline.translate) {
+    const kind = item.snapshot && item.snapshot.kind;
     item.f2Recognized = null;
     // Translation failures keep the recognition result so retry goes
-    // straight back to translating.
-    if (!item.snapshot || item.snapshot.kind !== "f2_translate") {
+    // straight back to translating; burn failures only retry burning.
+    if (kind !== "f2_translate" && kind !== "burn_in") {
       discardF2Pending(item.path);
     }
   }
-  resetItemTiming(item);
+  item.finishedAt = null;
+  if (item.time) item.time.textContent = "";
   clearItemError(item);
   item.status = "queued";
   item.li.classList.remove("error", "done", "cancelled");
@@ -1794,7 +1909,7 @@ function hasActiveWork() {
 
 function persistPendingQueue() {
   const rows = [];
-  for (const feature of ["f1", "f2", "f3", "f4"]) {
+  for (const feature of FEATURE_IDS) {
     for (const item of state.features[feature].items.values()) {
       if (item.removed) continue;
       const pending =
@@ -1811,6 +1926,7 @@ function persistPendingQueue() {
         path: item.path,
         audioTrack: item.audioTrack || 0,
         snapshot: snapshot || null,
+        pipeline: feature === "f1" ? item.pipeline || null : null,
       });
     }
   }
@@ -1818,6 +1934,34 @@ function persistPendingQueue() {
     if (rows.length) localStorage.setItem("qwensub-pending-queue", JSON.stringify(rows));
     else localStorage.removeItem("qwensub-pending-queue");
   } catch (_) {}
+}
+
+function pendingRowPipeline(row, feature, snapshot) {
+  if (feature !== "f1") return null;
+  if (row.pipeline && typeof row.pipeline === "object") {
+    const raw = { ...row.pipeline };
+    if (raw.burn && !raw.burnStyle && snapshot && snapshot.kind === "burn_in" && snapshot.params) {
+      raw.burnStyle = {
+        burnPreset: snapshot.params.burnPreset,
+        fontSize: snapshot.params.fontSize,
+        fontColor: snapshot.params.fontColor,
+      };
+    }
+    const pipeline = normalizeVideoPipeline(raw);
+    if (pipeline) return pipeline;
+  }
+  // 兼容旧版 f1 / f2 两个队列写出的待处理任务。
+  const kind = snapshot && snapshot.kind;
+  const translate = row.feature === "f2" || kind === "f2_recognize" || kind === "f2_translate";
+  const burn = kind === "burn_in";
+  const burnStyle = burn && snapshot && snapshot.params
+    ? {
+        burnPreset: snapshot.params.burnPreset,
+        fontSize: snapshot.params.fontSize,
+        fontColor: snapshot.params.fontColor,
+      }
+    : null;
+  return normalizeVideoPipeline({ translate, burn, burnStyle });
 }
 
 async function restorePendingQueue() {
@@ -1828,20 +1972,31 @@ async function restorePendingQueue() {
     rows = [];
   }
   if (!Array.isArray(rows) || !rows.length) return;
+  const pendingPriority = (row) => {
+    const feature = row.feature === "f2" ? "f1" : row.feature;
+    if (feature !== "f1") return 0;
+    const pipeline = pendingRowPipeline(row, feature, row.snapshot || null);
+    return pipeline && (pipeline.translate || pipeline.burn) ? 1 : 0;
+  };
+  rows = rows
+    .filter((row) => row && typeof row === "object")
+    .sort((a, b) => pendingPriority(b) - pendingPriority(a));
   let restored = 0;
   for (const row of rows) {
-    if (!row || !["f1", "f2", "f3", "f4"].includes(row.feature) || !row.path) continue;
-    if ((row.feature === "f2" || row.feature === "f3") && !state.hasApiKey) continue;
-    const item = addQueueItem(row.feature, row.path);
-    if (!item) continue;
-    item.audioTrack = Number(row.audioTrack) || 0;
+    if (!row || !row.path) continue;
+    const feature = row.feature === "f2" ? "f1" : row.feature;
+    if (!FEATURE_IDS.includes(feature)) continue;
     let snapshot = row.snapshot || null;
     if (snapshot && snapshot.kind === "f2_translate" && !row.recognizeSnapshot) snapshot = null;
-    if (row.feature === "f4" && !snapshot) {
-      item.removed = true;
-      item.li.remove();
-      state.features[row.feature].items.delete(row.path);
-      continue;
+    if (feature === "f4" && !snapshot) continue;
+    const pipeline = pendingRowPipeline(row, feature, snapshot);
+    if ((feature === "f3" || (pipeline && pipeline.translate)) && !state.hasApiKey) continue;
+    const item = addQueueItem(feature, row.path);
+    if (!item) continue;
+    item.audioTrack = Number(row.audioTrack) || 0;
+    if (pipeline) applyVideoPipelineToItem(item, pipeline);
+    if (snapshot && snapshot.kind === "burn_in") {
+      snapshot = { ...snapshot, params: { ...snapshot.params, feature } };
     }
     enqueueItem(item, snapshot);
     restored += 1;
@@ -1884,7 +2039,7 @@ function formatLogsForExport() {
 }
 
 function refreshRunDots() {
-  for (const f of ["f1", "f2", "f3", "f4"]) {
+  for (const f of FEATURE_IDS) {
     const running = featureJobsRunning(f);
     const cancelable =
       [...state.runningJobs.values()].some(
@@ -1959,33 +2114,34 @@ function buildJob(item, snapshot) {
   const { feature, path } = item;
   if (snapshot) return { feature, item, ...snapshot };
   if (feature === "f1") {
+    const format = (item.pipeline && item.pipeline.format) || state.format;
+    if (item.pipeline && item.pipeline.translate) {
+      // Stage 1: recognise. Translation settings ride in the snapshot so
+      // stage 2 uses what was selected when the item was queued.
+      return {
+        feature, item, kind: "f2_recognize",
+        command: "start_f2_recognize",
+        params: {
+          file: path,
+          language: state.language,
+          format,
+          overwrite: state.overwrite,
+          audioTrack: item.audioTrack || 0,
+          targetLanguage: $("target-f2").value,
+          outputMode: state.mode.f2,
+          translationModel: $("model-f2").value || null,
+        },
+      };
+    }
     return {
       feature, item, kind: "transcribe",
       command: "start_transcription",
       params: {
         files: [path],
         language: state.language,
-        format: state.format,
+        format,
         overwrite: state.overwrite,
         audioTracks: { [path]: item.audioTrack || 0 },
-      },
-    };
-  }
-  if (feature === "f2") {
-    // Stage 1: recognise. Translation settings ride in the snapshot so
-    // stage 2 uses what was selected when the item was queued.
-    return {
-      feature, item, kind: "f2_recognize",
-      command: "start_f2_recognize",
-      params: {
-        file: path,
-        language: state.language,
-        format: state.format,
-        overwrite: state.overwrite,
-        audioTrack: item.audioTrack || 0,
-        targetLanguage: $("target-f2").value,
-        outputMode: state.mode.f2,
-        translationModel: $("model-f2").value || null,
       },
     };
   }
@@ -2013,6 +2169,10 @@ function enqueueItem(item, snapshot) {
   // Retry snapshots must not keep a stale job id; pumpQueue adds the new one.
   const baseParams = { ...job.params };
   delete baseParams.jobId;
+  if (job.kind === "burn_in") {
+    if (baseParams.subtitle) item.subtitle = baseParams.subtitle;
+    baseParams.feature = job.feature;
+  }
   item.snapshot = { kind: job.kind, command: job.command, params: baseParams };
   if (job.kind === "f2_recognize") {
     item.f2RecognizeSnapshot = item.snapshot;
@@ -2039,7 +2199,7 @@ function enqueueF2Translate(item) {
   };
   const job = {
     id: nextJobId(),
-    feature: "f2",
+    feature: item.feature,
     item,
     kind: "f2_translate",
     command: "start_f2_translate",
@@ -2109,15 +2269,23 @@ async function chooseSubtitleForBurnItem(item) {
   }
 }
 
-function enqueueBurn(item, subtitlePath) {
-  const subtitle = subtitlePath || item.subtitle || item.output;
+function enqueueBurn(item, subtitlePath, options) {
+  const fallbackSubtitle =
+    item.output && BURNABLE_EXTENSIONS.has(extension(item.output)) ? item.output : null;
+  const subtitle = subtitlePath || item.subtitle || fallbackSubtitle;
   if (!subtitle) return;
   item.subtitle = subtitle;
-  resetItemTiming(item);
+  if (!options || options.resetTiming !== false) {
+    resetItemTiming(item);
+  } else {
+    item.finishedAt = null;
+    if (item.time) item.time.textContent = "";
+  }
+  const style = (options && options.style) || burnStyleParams();
   const snapshot = {
     kind: "burn_in",
     command: "start_burn_in",
-    params: { video: item.path, subtitle, feature: item.feature, ...burnStyleParams() },
+    params: { video: item.path, subtitle, feature: item.feature, ...style },
   };
   // Retry must re-run the burn, not the transcription snapshot from before.
   item.snapshot = snapshot;
@@ -2203,15 +2371,18 @@ function startJob(job) {
     state.runningJobs.delete(job.id);
     job.item.runningJobId = null;
     if (!job.item.removed) {
+      const burnFailed = job.kind === "burn_in" && Boolean(job.item.subtitle);
+      const message = burnFailed ? `字幕已生成，压制失败：${err}` : String(err);
       job.item.status = "error";
       job.item.finishedAt = Date.now();
       job.item.li.classList.remove("running");
       job.item.li.classList.add("error");
-      job.item.badge.textContent = "启动失败";
+      job.item.badge.textContent = burnFailed ? "压制失败" : "启动失败";
+      setItemError(job.item, message);
       renderItemActions(job.item);
       renderItemTime(job.item);
-      setStatus(job.feature, `启动失败：${err}`);
-      log(`任务启动失败（${job.command}）：${err}`, "error");
+      setStatus(job.feature, burnFailed ? `压制失败：${err}（字幕已保留）` : `启动失败：${err}`);
+      log(`任务启动失败（${job.command}）：${message}`, "error");
     }
     if (!updateFeatureProgress(job.feature)) setProgress(job.feature, 0);
     refreshRunDots();
@@ -2254,7 +2425,7 @@ function cancelAllFeature(feature) {
   state.jobQueue = remaining;
   for (const item of state.features[feature].items.values()) {
     if (!item.removed && item.status === "waiting") {
-      if (feature === "f2") discardF2Pending(item.path);
+      if (feature === "f1" && item.pipeline && item.pipeline.translate) discardF2Pending(item.path);
       item.status = "cancelled";
       item.badge.textContent = "已取消";
       item.li.classList.remove("waiting");
@@ -2277,7 +2448,7 @@ function clearFeatureList(feature) {
   }
   state.jobQueue = state.jobQueue.filter((job) => job.feature !== feature);
   for (const item of [...state.features[feature].items.values()]) {
-    if (feature === "f2") discardF2Pending(item.path);
+    if (feature === "f1" && item.pipeline && item.pipeline.translate) discardF2Pending(item.path);
     else if (feature === "f3") discardTranslationCheckpoint(item.path);
     item.removed = true;
     item.li.remove();
@@ -2382,8 +2553,13 @@ async function addFiles(feature, paths) {
     if (paths.length) setStatus(feature, "没有找到可处理的文件。");
     return;
   }
-  if ((feature === "f1" || feature === "f2") && !requireModel(feature)) return;
-  if ((feature === "f2" || feature === "f3") && !requireTranslation(feature)) return;
+  const videoPipeline = feature === "f1" ? currentVideoPipelineOptions() : null;
+  if (videoPipeline && videoPipeline.burn && !BURNABLE_EXTENSIONS.has(state.format)) {
+    setStatus("f1", "TXT 字幕不能压进视频，请先在设置中将字幕格式改为 SRT、VTT 或 ASS。");
+    return;
+  }
+  if (feature === "f1" && !requireModel(feature)) return;
+  if (((videoPipeline && videoPipeline.translate) || feature === "f3") && !requireTranslation(feature)) return;
   log(`添加任务（${feature}）：${accepted.map(fileName).join("、")}`, "debug");
   if (feature === "f4") {
     await addBurnFiles(accepted);
@@ -2393,7 +2569,8 @@ async function addFiles(feature, paths) {
   for (const path of accepted) {
     const item = addQueueItem(feature, path);
     if (!item) continue;
-    if (feature === "f1" || feature === "f2") {
+    if (feature === "f1") {
+      applyVideoPipelineToItem(item, videoPipeline);
       toProbe.push({ item, path });
     } else {
       enqueueItem(item);
@@ -2426,7 +2603,7 @@ async function addFiles(feature, paths) {
   await Promise.all(Array.from({ length: Math.min(4, pendingProbe.length) }, worker));
 }
 
-for (const f of ["f1", "f2", "f3", "f4"]) {
+for (const f of FEATURE_IDS) {
   $(`choose-${f}`).addEventListener("click", async () => {
     const files = f === "f3"
       ? await invoke("pick_subtitle_files", { defaultDir: null })
@@ -2800,6 +2977,7 @@ function handleTranscriptionEvent(data) {
   if (data.type === "file_recognized") {
     job.percent = 100;
     if (!item.removed) {
+      if (item.feature === "f1") item.subtitle = data.original_output || item.subtitle;
       item.f2Recognized = {
         originalOutput: data.original_output,
         cues: data.cues,
@@ -2810,7 +2988,7 @@ function handleTranscriptionEvent(data) {
       item.sub.textContent = data.original_output || item.path;
       item.badge.textContent = "识别完成，准备翻译";
     }
-    log(`f2 识别完成：${fileName(data.file || item.path)} → ${fileName(data.original_output || "")}（${data.cues} 条）`, "info");
+    log(`识别阶段完成：${fileName(data.file || item.path)} → ${fileName(data.original_output || "")}（${data.cues} 条）`, "info");
     return;
   }
 
@@ -2838,6 +3016,7 @@ function handleTranscriptionEvent(data) {
     if (!item.removed) {
       item.status = "done";
       item.output = data.output;
+      if (item.feature === "f1") item.subtitle = data.output;
       item.li.classList.remove("running");
       item.li.classList.add("done");
       item.badge.textContent = `完成 · ${fileName(data.output)}`;
@@ -2856,16 +3035,18 @@ function handleTranscriptionEvent(data) {
     if (job.kind === "f2_translate" && data.code === "recognition_lost") {
       item.snapshot = item.f2RecognizeSnapshot || null;
     }
+    const burnFailed = job.kind === "burn_in" && Boolean(item.subtitle);
+    const message = burnFailed ? `字幕已生成，压制失败：${data.message}` : data.message;
     if (!item.removed) {
       item.status = "error";
       item.li.classList.remove("running");
       item.li.classList.add("error");
       item.badge.textContent = "失败";
-      setItemError(item, data.message);
+      setItemError(item, message);
       renderItemActions(item);
     }
-    setStatus(feature, `生成失败：${data.message}`);
-    log(`任务失败 ${fileName(data.file || item.path)}：${data.message}`, "error");
+    setStatus(feature, burnFailed ? `压制失败：${data.message}（字幕已保留）` : `生成失败：${data.message}`);
+    log(`任务失败 ${fileName(data.file || item.path)}：${message}`, "error");
     return;
   }
 
@@ -2895,14 +3076,44 @@ function handleTranscriptionEvent(data) {
       log(`任务异常终止：${fileName(item.path)}（${data.job_id}）`, "error");
       renderItemActions(item);
     }
-    const status = item.status;
-    finishJob(data.job_id);
+    let status = item.status;
+    if (job.cancelRequested && !item.removed && !["done", "error", "cancelled"].includes(status)) {
+      status = "cancelled";
+      item.status = "cancelled";
+      item.li.classList.remove("running");
+      item.badge.textContent = "已取消";
+      renderItemActions(item);
+    }
+    const autoBurn =
+      !item.removed &&
+      !job.cancelRequested &&
+      item.feature === "f1" &&
+      item.pipeline &&
+      item.pipeline.burn &&
+      status === "done" &&
+      (finishedKind === "transcribe" || finishedKind === "f2_translate") &&
+      item.output &&
+      BURNABLE_EXTENSIONS.has(extension(item.output));
+    const skippedBurn =
+      !item.removed &&
+      !job.cancelRequested &&
+      item.feature === "f1" &&
+      item.pipeline &&
+      item.pipeline.burn &&
+      status === "done" &&
+      (finishedKind === "transcribe" || finishedKind === "f2_translate") &&
+      item.output &&
+      !BURNABLE_EXTENSIONS.has(extension(item.output));
     if (finishedKind === "f2_recognize" && status === "queued" && !item.removed && recognized) {
       enqueueF2Translate(item);
+    } else if (autoBurn) {
+      enqueueBurn(item, item.output, { style: item.pipeline.burnStyle, resetTiming: false });
     } else if (!item.removed && ["done", "error", "cancelled"].includes(status)) {
       item.finishedAt = Date.now();
       renderItemTime(item);
     }
+    if (skippedBurn) showToast("输出为 TXT，已跳过压制", "info");
+    finishJob(data.job_id);
     updateFeatureTotal(feature);
     if (!updateFeatureProgress(feature) && status !== "done") {
       setProgress(feature, 0);
@@ -2970,7 +3181,7 @@ async function initEvents() {
   });
 
   await getCurrentWebview().onDragDropEvent((event) => {
-    const feature = ["f1", "f2", "f3", "f4"].includes(state.page) ? state.page : null;
+    const feature = FEATURE_IDS.includes(state.page) ? state.page : null;
     if (!feature) return;
     const zone = $(`drop-${feature}`);
     if (event.payload.type === "over") {

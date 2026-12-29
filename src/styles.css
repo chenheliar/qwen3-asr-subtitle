@@ -325,6 +325,7 @@ textarea { resize: vertical; padding: 8px 10px; line-height: 1.65; }
 .switch-input:checked + .switch-track .switch-thumb { left: 21px; width: 14px; height: 14px; background: var(--primary-foreground); }
 .switch-input:focus-visible + .switch-track { outline: 2px solid var(--ring); outline-offset: 2px; }
 .switch-input:disabled + .switch-track { opacity: 0.5; }
+.switch-label.disabled { opacity: 0.55; cursor: default; }
 
 /* ---------------------------------------------------------- feature ---- */
 .card {
@@ -652,6 +653,8 @@ textarea { resize: vertical; padding: 8px 10px; line-height: 1.65; }
 .burn-color-row { display: flex; align-items: center; gap: 6px; }
 .burn-color-row input[type="color"] { width: 42px; height: 32px; padding: 2px; border: 1px solid var(--control-border); border-bottom-color: var(--control-bottom-border); border-radius: var(--radius-input); background: var(--control-fill); cursor: pointer; }
 .burn-color-hex { width: 92px; font-variant-numeric: tabular-nums; text-transform: uppercase; }
+.burn-inline-num { width: 76px; font-variant-numeric: tabular-nums; }
+.burn-inline-color { width: 42px; height: 32px; padding: 2px; border: 1px solid var(--control-border); border-bottom-color: var(--control-bottom-border); border-radius: var(--radius-input); background: var(--control-fill); cursor: pointer; }
 .burn-preview-wrap { flex: 1; min-width: 220px; }
 .burn-preview { display: flex; align-items: center; justify-content: center; height: 56px; padding: 0 12px; overflow: hidden; border-radius: var(--radius); background: var(--burn-preview-bg); }
 .burn-preview span { font-size: 22px; font-weight: 600; line-height: 1.2; white-space: nowrap; }

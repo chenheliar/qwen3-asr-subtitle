@@ -49,11 +49,6 @@
           <span class="nav-label">视频生成字幕</span>
           <span class="run-dot hidden" id="dot-f1" aria-hidden="true"></span>
         </button>
-        <button class="nav-item" id="nav-f2" data-page="f2" data-active="false" type="button">
-          <svg class="icon" aria-hidden="true"><use href="#i-translate"></use></svg>
-          <span class="nav-label">视频生成翻译字幕</span>
-          <span class="run-dot hidden" id="dot-f2" aria-hidden="true"></span>
-        </button>
         <button class="nav-item" id="nav-f3" data-page="f3" data-active="false" type="button">
           <svg class="icon" aria-hidden="true"><use href="#i-file"></use></svg>
           <span class="nav-label">字幕翻译</span>
@@ -107,7 +102,7 @@
           <div class="page-head">
             <div>
               <h1 class="page-title">视频生成字幕</h1>
-              <p class="page-desc">拖入视频，自动生成原文字幕文件，就在视频旁边。</p>
+              <p class="page-desc">拖入视频，自动生成原文字幕；可选同时翻译，并把字幕压进视频。</p>
             </div>
             <div class="page-head-actions">
               <button class="btn btn-primary" id="choose-f1" type="button">
@@ -144,12 +139,69 @@
                 </div>
               </div>
             </div>
+            <div class="option-row">
+              <span class="option-label">处理选项</span>
+              <label class="switch-label" for="video-translate-toggle">
+                <input class="switch-input" type="checkbox" id="video-translate-toggle" aria-controls="translate-row-f1" />
+                <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                <span>同时翻译</span>
+              </label>
+              <label class="switch-label" for="video-burn-toggle">
+                <input class="switch-input" type="checkbox" id="video-burn-toggle" aria-controls="burn-row-f1" />
+                <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                <span>同时压进视频</span>
+              </label>
+              <span class="field-hint" id="video-burn-hint"></span>
+            </div>
+            <div class="option-row hidden" id="translate-row-f1">
+              <span class="option-label">翻译成</span>
+              <div class="nselect nselect-inline" id="target-f2" data-value="" tabindex="0" role="combobox" aria-haspopup="listbox" aria-expanded="false" title="翻译目标语言">
+                <span class="nselect-label">选择语言</span>
+                <svg class="icon nselect-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+                <div class="nselect-menu" role="listbox"></div>
+              </div>
+              <span class="option-label inline">输出</span>
+              <div class="chip-row" id="mode-row-f2">
+                <button class="chip" data-mode="bilingual" type="button">双语字幕</button>
+                <button class="chip" data-mode="translated" type="button">仅译文</button>
+              </div>
+              <span class="option-label inline">模型</span>
+              <div class="nselect nselect-inline" id="model-f2" data-value="" tabindex="0" role="combobox" aria-haspopup="listbox" aria-expanded="false" title="翻译模型">
+                <span class="nselect-label">默认模型</span>
+                <svg class="icon nselect-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+                <div class="nselect-menu" role="listbox"></div>
+              </div>
+              <button class="link-btn" id="provider-f2" type="button" title="翻译服务设置"></button>
+            </div>
+            <div class="option-row hidden" id="burn-row-f1">
+              <span class="option-label">字幕样式</span>
+              <div class="nselect nselect-inline" id="burn-preset-f1" data-value="classic" tabindex="0" role="combobox" aria-haspopup="listbox" aria-expanded="false" title="字幕样式预设">
+                <span class="nselect-label">经典白字</span>
+                <svg class="icon nselect-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+                <div class="nselect-menu" role="listbox">
+                  <button class="nselect-option" type="button" role="option" data-value="classic">经典白字</button>
+                  <button class="nselect-option" type="button" role="option" data-value="cinema">电影黄字</button>
+                  <button class="nselect-option" type="button" role="option" data-value="box">黑底白字</button>
+                  <button class="nselect-option" type="button" role="option" data-value="invert">白底黑字</button>
+                  <button class="nselect-option" type="button" role="option" data-value="heavy">粗描边</button>
+                  <button class="nselect-option" type="button" role="option" data-value="neon">霓虹青字</button>
+                  <button class="nselect-option" type="button" role="option" data-value="sweet">甜心粉字</button>
+                  <button class="nselect-option" type="button" role="option" data-value="minimal">极简细白</button>
+                  <button class="nselect-option" type="button" role="option" data-value="gold">鎏金标题</button>
+                </div>
+              </div>
+              <span class="option-label inline">字号</span>
+              <input type="number" id="burn-font-size-f1" class="burn-inline-num" min="24" max="96" step="2" value="48" aria-label="字幕字号" />
+              <span class="option-label inline">颜色</span>
+              <input type="color" id="burn-color-f1" class="burn-inline-color" aria-label="字幕字体颜色" />
+              <span class="field-hint">与「字幕压进视频」页共用样式；输出 视频名.subtitled.mp4，同时保留字幕文件。</span>
+            </div>
           </div>
 
           <div class="drop-zone" id="drop-f1" role="button" tabindex="0" aria-label="选择或拖入视频文件">
             <div class="drop-icon"><svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg></div>
             <p class="drop-title">把视频拖到这里</p>
-            <p class="drop-hint">松手后自动开始，也可以点击选择文件。支持 MP4 / MKV / MOV / AVI / WebM 及常见音频格式，可一次拖入多个文件或整个文件夹。</p>
+            <p class="drop-hint">松手后自动开始，也可以点击选择文件。支持 MP4 / MKV / MOV / AVI / WebM 及常见音频格式，可一次拖入多个文件或整个文件夹；勾选同时翻译或压进视频后会继续完成后续步骤。</p>
           </div>
 
           <div class="queue-block">
@@ -171,97 +223,6 @@
             <div class="progress-track"><div class="progress-fill" id="progress-f1"></div></div>
             <p class="status" id="status-f1" role="status" aria-live="polite">就绪。第一次生成会先把模型加载到显卡，需要等几十秒。</p>
             <p class="queue-total" id="total-f1" role="status" aria-live="polite"></p>
-          </div>
-        </section>
-
-        <section class="page hidden" id="page-f2">
-          <div class="page-head">
-            <div>
-              <h1 class="page-title">视频生成翻译字幕</h1>
-              <p class="page-desc">拖入视频，识别后自动翻译，生成双语或仅译文字幕。</p>
-            </div>
-            <div class="page-head-actions">
-              <button class="btn btn-primary" id="choose-f2" type="button">
-                <svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg><span>选择视频</span>
-              </button>
-              <button class="btn" id="choose-folder-f2" type="button">
-                <svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg><span>选择文件夹</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="card option-card">
-            <div class="option-row">
-              <span class="option-label">视频语言</span>
-              <div class="chip-row" id="language-row-f2">
-                <button class="chip" data-language="auto" type="button">自动检测</button>
-                <button class="chip" data-language="Chinese" type="button">中文</button>
-                <button class="chip" data-language="English" type="button">英文</button>
-                <button class="chip" data-language="Japanese" type="button">日语</button>
-              </div>
-              <div class="nselect nselect-inline" id="language-more-f2" data-value="" tabindex="0" role="combobox" aria-haspopup="listbox" aria-expanded="false" title="更多语言">
-                <span class="nselect-label">更多语言…</span>
-                <svg class="icon nselect-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
-                <div class="nselect-menu" role="listbox">
-                  <button class="nselect-option" type="button" role="option" data-value="">更多语言…</button>
-                  <button class="nselect-option" type="button" role="option" data-value="Cantonese">粤语</button>
-                  <button class="nselect-option" type="button" role="option" data-value="Korean">韩语</button>
-                  <button class="nselect-option" type="button" role="option" data-value="French">法语</button>
-                  <button class="nselect-option" type="button" role="option" data-value="German">德语</button>
-                  <button class="nselect-option" type="button" role="option" data-value="Spanish">西班牙语</button>
-                  <button class="nselect-option" type="button" role="option" data-value="Portuguese">葡萄牙语</button>
-                  <button class="nselect-option" type="button" role="option" data-value="Italian">意大利语</button>
-                  <button class="nselect-option" type="button" role="option" data-value="Russian">俄语</button>
-                </div>
-              </div>
-            </div>
-            <div class="option-row">
-              <span class="option-label">翻译成</span>
-              <div class="nselect nselect-inline" id="target-f2" data-value="" tabindex="0" role="combobox" aria-haspopup="listbox" aria-expanded="false" title="翻译目标语言">
-                <span class="nselect-label">选择语言</span>
-                <svg class="icon nselect-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
-                <div class="nselect-menu" role="listbox"></div>
-              </div>
-              <span class="option-label inline">输出</span>
-              <div class="chip-row" id="mode-row-f2">
-                <button class="chip" data-mode="bilingual" type="button">双语字幕</button>
-                <button class="chip" data-mode="translated" type="button">仅译文</button>
-              </div>
-              <span class="option-label inline">模型</span>
-              <div class="nselect nselect-inline" id="model-f2" data-value="" tabindex="0" role="combobox" aria-haspopup="listbox" aria-expanded="false" title="翻译模型">
-                <span class="nselect-label">默认模型</span>
-                <svg class="icon nselect-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
-                <div class="nselect-menu" role="listbox"></div>
-              </div>
-              <button class="link-btn" id="provider-f2" type="button" title="翻译服务设置"></button>
-            </div>
-          </div>
-
-          <div class="drop-zone" id="drop-f2" role="button" tabindex="0" aria-label="选择或拖入视频文件">
-            <div class="drop-icon"><svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg></div>
-            <p class="drop-title">把视频拖到这里</p>
-            <p class="drop-hint">松手后自动开始识别并翻译，也可以点击选择文件。支持 MP4 / MKV / MOV / AVI / WebM 及常见音频格式，可一次拖入多个文件或整个文件夹。</p>
-          </div>
-
-          <div class="queue-block">
-            <div class="section-head">
-              <h2 class="section-title">任务队列</h2>
-              <div class="command-bar">
-                <button class="cmd-btn" id="cancel-f2" type="button" disabled>
-                  <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg><span>全部取消</span>
-                </button>
-                <button class="cmd-btn" id="retry-failed-f2" type="button" disabled>
-                  <svg class="icon" aria-hidden="true"><use href="#i-retry"></use></svg><span>重试失败项</span>
-                </button>
-                <button class="cmd-btn" id="clear-f2" type="button">
-                  <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg><span>清空列表</span>
-                </button>
-              </div>
-            </div>
-            <ul class="queue" id="queue-f2"></ul>
-            <div class="progress-track"><div class="progress-fill" id="progress-f2"></div></div>
-            <p class="status" id="status-f2" role="status" aria-live="polite">就绪。</p>
-            <p class="queue-total" id="total-f2" role="status" aria-live="polite"></p>
           </div>
         </section>
 
@@ -678,7 +639,7 @@
                 <span class="field-label">可用模型</span>
                 <div class="field-stack grow">
                   <div class="model-check-list" id="model-check-list" role="group" aria-label="勾选可用模型"></div>
-                  <span class="field-hint">勾选多个模型后，可以在「视频生成翻译字幕」和「字幕翻译」页面分别选择要使用的模型。</span>
+                  <span class="field-hint">勾选多个模型后，可以在「视频生成字幕」的翻译选项和「字幕翻译」页面分别选择要使用的模型。</span>
                 </div>
               </div>
               <div class="field hidden" id="base-url-row">
