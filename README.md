@@ -166,9 +166,9 @@
 
 ## 开发者：构建安装包
 
-GitHub Actions（`.github/workflows/build-windows.yml`）会在推送到 `main`、打 `v*` 标签或手动触发时自动生成 NSIS 安装包，并自动发布或更新当前版本（`src-tauri/tauri.conf.json` 里的 version，如 `v0.5.2`）的 GitHub Release；同一 Release 的 Assets 还会上传 CUDA 加速组件 ZIP、角色分离组件 ZIP 和 `SHA256SUMS.txt`（两个组件 ZIP 的 SHA-256）。推送到 `main` 成功后，在 Releases 页面即可直接下载最新安装包和可选组件。
+GitHub Actions（`.github/workflows/build-windows.yml`）会在推送 `v*` 版本标签（如 `v0.5.2`）或手动触发时自动生成 NSIS 安装包并发布 GitHub Release；普通推送到 `main` 不会触发构建或发版。同一 Release 的 Assets 还会上传 CUDA 加速组件 ZIP、角色分离组件 ZIP 和 `SHA256SUMS.txt`（两个组件 ZIP 的 SHA-256）。发布完成后在 Releases 页面即可下载安装包和可选组件。
 
-发布新版本时，把 `src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`（`qwen3-asr-subtitle` 包）和 `src-tauri/tauri.conf.json` 的版本号同步修改，并新增 `docs/release-notes/v<版本>.md`。工作流会按 `tauri.conf.json` 的 version 创建对应标签的 Release，并把该说明文件作为 Release 正文；说明文件缺失时发布会失败。
+发布新版本时，先同步修改 `src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`（`qwen3-asr-subtitle` 包）和 `src-tauri/tauri.conf.json` 的版本号，并新增 `docs/release-notes/v<版本>.md`，提交到 `main` 后再打并推送 `v<版本>` 标签触发发布。标签推送时工作流使用该标签创建 Release，并把对应的发布说明作为 Release 正文；说明文件缺失时发布会失败。手动触发（`workflow_dispatch`）时按 `tauri.conf.json` 的 version 推导 Release 标签。
 
 本地构建（Windows）：直接双击 `scripts\build.bat` 即可完成打包（会准备 ffmpeg / llama 运行组件、生成图标、检查前端、运行 Rust 单元测试并构建 NSIS 安装包）；开发调试双击 `scripts\dev.bat` 启动 `tauri dev`。需要手动控制步骤或生成 CUDA / 角色分离可选组件 ZIP 时，按下面的完整流程执行：
 
