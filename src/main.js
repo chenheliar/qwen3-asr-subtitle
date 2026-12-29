@@ -943,9 +943,12 @@ function selectMode(scope, mode, persist) {
   document.querySelectorAll(`#mode-row-${scope} .chip`).forEach((btn) => {
     btn.classList.toggle("selected", btn.dataset.mode === mode);
   });
-  if (persist && scope === "f2") state.ui.f2_mode = mode;
-  if (persist && scope === "f3") state.ui.f3_mode = mode;
-  if (persist && (scope === "f2" || scope === "f3")) saveUiPrefs();
+  if (persist && (scope === "f2" || scope === "f3")) {
+    const fallbackMode = state.translation && state.translation.output_mode;
+    if (scope === "f2") state.ui.f2_mode = mode === fallbackMode ? null : mode;
+    else state.ui.f3_mode = mode === fallbackMode ? null : mode;
+    saveUiPrefs();
+  }
   if (persist && scope === "settings") schedulePersistTranslation();
 }
 for (const scope of ["f2", "f3", "settings"]) {
@@ -955,13 +958,19 @@ for (const scope of ["f2", "f3", "settings"]) {
 }
 for (const f of ["f2", "f3"]) {
   $(`target-${f}`).addEventListener("change", (e) => {
-    if (f === "f2") state.ui.f2_target = e.target.value;
-    else state.ui.f3_target = e.target.value;
+    const value = e.target.value;
+    const fallback = state.translation && state.translation.target_language;
+    const override = value && value !== fallback ? value : null;
+    if (f === "f2") state.ui.f2_target = override;
+    else state.ui.f3_target = override;
     saveUiPrefs();
   });
   $(`model-${f}`).addEventListener("change", (e) => {
-    if (f === "f2") state.ui.f2_model = e.target.value || null;
-    else state.ui.f3_model = e.target.value || null;
+    const value = e.target.value || null;
+    const fallback = state.translation ? String(state.translation.model || "").trim() : "";
+    const override = value && value !== fallback ? value : null;
+    if (f === "f2") state.ui.f2_model = override;
+    else state.ui.f3_model = override;
     saveUiPrefs();
     refreshProviderLabels();
   });
@@ -1191,6 +1200,17 @@ function updateApiKeyStatus(hasApiKey) {
     ? "API Key 已保存到系统凭据管理器，留空表示不修改。"
     : "还没有填写 API Key，请先在翻译服务商控制台创建并粘贴到这里保存；API Key 只保存在系统凭据管理器。";
 }
+function applyFeatureTranslationDefaults(settings) {
+  const defaultTarget = settings.target_language || "中文";
+  const defaultMode = settings.output_mode || "bilingual";
+  for (const f of ["f2", "f3"]) {
+    const target = (f === "f2" ? state.ui.f2_target : state.ui.f3_target) || defaultTarget;
+    const select = $(`target-${f}`);
+    if ([...select.options].some((o) => o.value === target)) select.value = target;
+    const mode = (f === "f2" ? state.ui.f2_mode : state.ui.f3_mode) || defaultMode;
+    selectMode(f, mode);
+  }
+}
 function applyTranslationSettings(settings, hasApiKey) {
   const normalized = normalizeTranslationModels(settings.models);
   const model = settings.model || (normalized.length ? normalized[0] : "") || PROVIDER_DEFAULT_MODELS[settings.provider] || "";
@@ -1208,15 +1228,8 @@ function applyTranslationSettings(settings, hasApiKey) {
   $("translation-concurrency").value = String(concurrency);
   updateApiKeyStatus(hasApiKey);
   if (state.fetchedModels.length) renderModelChecklist(state.fetchedModels, normalized);
-  const defaultTarget = settings.target_language || "中文";
   const defaultMode = settings.output_mode || "bilingual";
-  for (const f of ["f2", "f3"]) {
-    const target = (f === "f2" ? state.ui.f2_target : state.ui.f3_target) || defaultTarget;
-    const select = $(`target-${f}`);
-    if ([...select.options].some((o) => o.value === target)) select.value = target;
-    const mode = (f === "f2" ? state.ui.f2_mode : state.ui.f3_mode) || defaultMode;
-    selectMode(f, mode);
-  }
+  applyFeatureTranslationDefaults(settings);
   selectMode("settings", defaultMode);
   refreshFeatureModelSelects();
 }
@@ -1238,6 +1251,7 @@ function schedulePersistTranslation() {
       });
       state.translation = settings;
       state.hasApiKey = hasApiKey;
+      applyFeatureTranslationDefaults(settings);
       refreshFeatureModelSelects();
       updateApiKeyStatus(hasApiKey);
     } catch (err) {
