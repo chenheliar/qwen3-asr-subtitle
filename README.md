@@ -166,7 +166,7 @@
 
 ## 开发者：构建安装包
 
-GitHub Actions（`.github/workflows/build-windows.yml`）会在推送到 `main`、打 `v*` 标签或手动触发时自动生成 NSIS 安装包，并自动发布或更新当前版本（`src-tauri/tauri.conf.json` 里的 version，如 `v0.5.1`）的 GitHub Release；同一 Release 的 Assets 还会上传 CUDA 加速组件 ZIP、角色分离组件 ZIP 和 `SHA256SUMS.txt`（两个组件 ZIP 的 SHA-256）。推送到 `main` 成功后，在 Releases 页面即可直接下载最新安装包和可选组件。
+GitHub Actions（`.github/workflows/build-windows.yml`）会在推送到 `main`、打 `v*` 标签或手动触发时自动生成 NSIS 安装包，并自动发布或更新当前版本（`src-tauri/tauri.conf.json` 里的 version，如 `v0.5.2`）的 GitHub Release；同一 Release 的 Assets 还会上传 CUDA 加速组件 ZIP、角色分离组件 ZIP 和 `SHA256SUMS.txt`（两个组件 ZIP 的 SHA-256）。推送到 `main` 成功后，在 Releases 页面即可直接下载最新安装包和可选组件。
 
 发布新版本时，把 `src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`（`qwen3-asr-subtitle` 包）和 `src-tauri/tauri.conf.json` 的版本号同步修改，并新增 `docs/release-notes/v<版本>.md`。工作流会按 `tauri.conf.json` 的 version 创建对应标签的 Release，并把该说明文件作为 Release 正文；说明文件缺失时发布会失败。
 
