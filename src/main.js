@@ -1369,7 +1369,7 @@ $("test-translation-button").addEventListener("click", async () => {
 });
 $("clear-api-key-button").addEventListener("click", async () => {
   try {
-    await invoke("clear_api_key");
+    await invoke("clear_api_key", { provider: $("provider").value });
     state.hasApiKey = false;
     $("api-key").value = "";
     $("api-key-status").textContent = "API Key 已清除。";

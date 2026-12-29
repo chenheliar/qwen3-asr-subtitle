@@ -792,10 +792,12 @@ struct TranslationSettingsView {
 }
 
 #[tauri::command]
-fn clear_api_key(app: AppHandle) -> Result<bool, String> {
-    let data_dir = app_data_dir(&app)?;
-    let settings = config::load_config(&data_dir).translation;
-    config::save_api_key(&settings.provider, "")?;
+fn clear_api_key(provider: String) -> Result<bool, String> {
+    let provider = provider.trim().to_ascii_lowercase();
+    if provider.is_empty() {
+        return Err("未知的翻译服务商。".to_string());
+    }
+    config::save_api_key(&provider, "")?;
     Ok(false)
 }
 
